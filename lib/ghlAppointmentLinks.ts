@@ -35,6 +35,11 @@ export interface GhlAppointmentLink {
   lastPushAt: string | null;
   lastPullAt: string | null;
   lastError: string | null;
+  /** The opportunity a calendar "showed" mark moved into "Showed didn't
+   *  close", and the stage it came from — so a corrected mark can put it back
+   *  (lib/ghlCrmSync.ts bestEffortUndoShowed). Null when nothing was moved. */
+  funnelOppId: string | null;
+  funnelPrevStageId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -67,6 +72,8 @@ function rowToLink(row: Record<string, unknown>): GhlAppointmentLink {
     lastPushAt: row.last_push_at != null ? String(row.last_push_at) : null,
     lastPullAt: row.last_pull_at != null ? String(row.last_pull_at) : null,
     lastError: row.last_error != null ? String(row.last_error) : null,
+    funnelOppId: row.funnel_opp_id != null ? String(row.funnel_opp_id) : null,
+    funnelPrevStageId: row.funnel_prev_stage_id != null ? String(row.funnel_prev_stage_id) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -289,5 +296,32 @@ export async function updateLinkSyncState(input: UpdateSyncStateInput): Promise<
   await db.execute({
     sql: `UPDATE ghl_appointment_links SET ${fields.join(", ")} WHERE google_event_id = ?`,
     args,
+  });
+}
+
+/** Remember where a "showed" mark moved the lead's opportunity FROM. The first
+ *  move wins: re-marking showed (already in the stage) must not overwrite the
+ *  original stage with "Showed didn't close" itself. */
+export async function rememberFunnelMove(
+  googleEventId: string,
+  opportunityId: string,
+  fromStageId: string
+): Promise<void> {
+  await ensureMigrated();
+  await getDb().execute({
+    sql: `UPDATE ghl_appointment_links
+             SET funnel_opp_id = ?, funnel_prev_stage_id = ?
+           WHERE google_event_id = ? AND funnel_opp_id IS NULL`,
+    args: [opportunityId, fromStageId, googleEventId],
+  });
+}
+
+export async function clearFunnelMove(googleEventId: string): Promise<void> {
+  await ensureMigrated();
+  await getDb().execute({
+    sql: `UPDATE ghl_appointment_links
+             SET funnel_opp_id = NULL, funnel_prev_stage_id = NULL
+           WHERE google_event_id = ?`,
+    args: [googleEventId],
   });
 }

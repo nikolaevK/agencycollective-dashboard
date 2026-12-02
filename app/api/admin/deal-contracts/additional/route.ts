@@ -13,6 +13,7 @@ import {
 import { findContractTemplate } from "@/lib/contractTemplates";
 import { docusealArchiveSubmission, DocuSealApiError } from "@/lib/docuseal/client";
 import { scheduleDealGhlSync } from "@/lib/ghlDealSync";
+import { syncDealStatusWithContracts } from "@/lib/dealContractLifecycle";
 import crypto from "crypto";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -132,8 +133,10 @@ export async function PATCH(req: NextRequest) {
         sentAt: null,
         status: "pending",
       });
-      // The replaced proposal's link is dead — refresh the lead's GHL links/tags.
+      // The replaced proposal's link is dead — the deal stops waiting on it,
+      // and the lead's GHL links/tags are refreshed.
       if (contract.status !== "pending") {
+        await syncDealStatusWithContracts(contract.dealId);
         scheduleDealGhlSync(contract.dealId, "contract replaced", { clearIfNone: true });
       }
       return NextResponse.json({ success: true, warning: archiveWarning });
@@ -203,6 +206,7 @@ export async function DELETE(req: NextRequest) {
   const deleted = await deleteAdditionalContract(id);
   if (!deleted) return NextResponse.json({ error: "Contract not found" }, { status: 404 });
   if (contract.status !== "pending") {
+    await syncDealStatusWithContracts(contract.dealId);
     scheduleDealGhlSync(contract.dealId, "contract deleted", { clearIfNone: true });
   }
   return NextResponse.json({ success: true });

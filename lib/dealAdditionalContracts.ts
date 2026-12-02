@@ -106,8 +106,11 @@ export async function updateAdditionalContract(
     documentUrls?: string[] | null;
     clientEmail?: string | null;
     sortOrder?: number;
-  }
-): Promise<void> {
+  },
+  /** `unlessSigned`: skip the write when the row is signed by now (a send
+   *  that raced a signature must never turn a signed contract back to sent). */
+  opts: { unlessSigned?: boolean } = {}
+): Promise<boolean> {
   const fields: string[] = [];
   const args: (string | number | null)[] = [];
 
@@ -123,13 +126,15 @@ export async function updateAdditionalContract(
   if (changes.clientEmail !== undefined) { fields.push("client_email = ?"); args.push(changes.clientEmail); }
   if (changes.sortOrder !== undefined) { fields.push("sort_order = ?"); args.push(changes.sortOrder); }
 
-  if (fields.length === 0) return;
+  if (fields.length === 0) return false;
   fields.push("updated_at = datetime('now')");
   args.push(id);
 
   await ensureMigrated();
   const db = getDb();
-  await db.execute({ sql: `UPDATE deal_additional_contracts SET ${fields.join(", ")} WHERE id = ?`, args });
+  const guard = opts.unlessSigned ? " AND status != 'signed'" : "";
+  const result = await db.execute({ sql: `UPDATE deal_additional_contracts SET ${fields.join(", ")} WHERE id = ?${guard}`, args });
+  return (result.rowsAffected ?? 0) > 0;
 }
 
 export async function deleteAdditionalContract(id: string): Promise<boolean> {

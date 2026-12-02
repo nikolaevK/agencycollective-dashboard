@@ -28,9 +28,11 @@ import { appendTimeFrameParams, buildTimeFrame, type TimeFrame } from "@/lib/tim
 // out of the admin queue — closers manage them in their own portal — so the
 // admin only ever pivots between closed and pending_signature here.
 type StatusFilter = "all" | "closed" | "pending_signature";
-// "needs_review" short-circuits the paid check — it matches deals whose
-// invoice is still a draft awaiting admin approval. "agent_ready" = the
-// deal-prep agent finished preparing it (ready, or flagged for input).
+// "needs_review" ("Needs attention") short-circuits the paid check AND the
+// month picker — it lists every deal still waiting on an admin, from every
+// month: a draft invoice to review and send, a contract that never went out,
+// a declined or expired contract. "agent_ready" = the deal-prep agent finished
+// preparing it (ready, or flagged for input).
 type PaidFilter = "all" | "paid" | "unpaid" | "needs_review" | "agent_ready";
 
 interface AdminDeal extends DealPublic {
@@ -40,6 +42,9 @@ interface AdminDeal extends DealPublic {
   closerName?: string | null;
   setterName?: string | null;
   agentPrep?: DealAgentPrepBadgeData | null;
+  /** What the deal still needs from an admin (server-computed, may be empty). */
+  attention?: string[];
+  ghlSync?: { state: string | null; detail: string | null; subAccountId: string | null } | null;
 }
 
 interface TeamStatsEnvelope {
@@ -48,8 +53,8 @@ interface TeamStatsEnvelope {
   closeRate: number;
 }
 
-function needsReview(d: AdminDeal): boolean {
-  return d.invoiceStatus === "draft";
+function matchesSearch(d: AdminDeal, q: string): boolean {
+  return [d.clientName, d.brandName, d.closerName, d.invoiceNumber, d.clientEmail].some((v) => v?.toLowerCase().includes(q));
 }
 
 function agentReady(d: AdminDeal): boolean {
@@ -139,31 +144,44 @@ export default function AdminDealsPage() {
     refetchInterval: 120_000,
   });
 
+  // Everything waiting on an admin, from EVERY month — a deal left unsent in
+  // October must not drop out of sight when the list rolls over to November.
+  const { data: attentionDeals = [] } = useQuery<AdminDeal[]>({
+    queryKey: ["admin-deals", "attention"],
+    queryFn: async () => {
+      const res = await fetch("/api/admin/deals?attention=1");
+      if (!res.ok) throw new Error(`Failed to load deals: ${res.status}`);
+      const json = await res.json();
+      return json.data ?? [];
+    },
+    staleTime: 30_000,
+    refetchInterval: 120_000,
+  });
+  const attentionView = paidFilter === "needs_review";
+
   // Search filters the LIST only (not metrics).
-  const baseFiltered = useMemo(() => {
-    if (!search.trim()) return deals;
-    const q = search.toLowerCase().trim();
-    return deals.filter((d) =>
-      [d.clientName, d.brandName, d.closerName, d.invoiceNumber].some((v) => v?.toLowerCase().includes(q))
-    );
-  }, [deals, search]);
+  const q = search.toLowerCase().trim();
+  const baseFiltered = useMemo(() => (q ? deals.filter((d) => matchesSearch(d, q)) : deals), [deals, q]);
+  const attentionFiltered = useMemo(
+    () => (q ? attentionDeals.filter((d) => matchesSearch(d, q)) : attentionDeals),
+    [attentionDeals, q]
+  );
 
   const filtered = useMemo(() => {
-    let result = baseFiltered;
+    let result = attentionView ? attentionFiltered : baseFiltered;
     if (statusFilter !== "all") result = result.filter((d) => d.status === statusFilter);
-    if (paidFilter === "needs_review") result = result.filter(needsReview);
-    else if (paidFilter === "agent_ready") result = result.filter(agentReady);
-    else if (paidFilter !== "all") result = result.filter((d) => d.paidStatus === paidFilter);
+    if (paidFilter === "agent_ready") result = result.filter(agentReady);
+    else if (paidFilter === "paid" || paidFilter === "unpaid") result = result.filter((d) => d.paidStatus === paidFilter);
     return result;
-  }, [baseFiltered, statusFilter, paidFilter]);
+  }, [attentionView, attentionFiltered, baseFiltered, statusFilter, paidFilter]);
 
   // Pill counts for the visible LIST (post-search, pre-status/paid).
   const statusBase = useMemo(() => {
     if (paidFilter === "all") return baseFiltered;
-    if (paidFilter === "needs_review") return baseFiltered.filter(needsReview);
+    if (paidFilter === "needs_review") return attentionFiltered;
     if (paidFilter === "agent_ready") return baseFiltered.filter(agentReady);
     return baseFiltered.filter((d) => d.paidStatus === paidFilter);
-  }, [baseFiltered, paidFilter]);
+  }, [baseFiltered, attentionFiltered, paidFilter]);
   const paidBase = useMemo(() => {
     if (statusFilter === "all") return baseFiltered;
     return baseFiltered.filter((d) => d.status === statusFilter);
@@ -173,12 +191,11 @@ export default function AdminDealsPage() {
   const pendingCount = statusBase.filter((d) => d.status === "pending_signature").length;
   const paidCount = paidBase.filter((d) => d.paidStatus === "paid").length;
   const unpaidCount = paidBase.filter((d) => d.paidStatus === "unpaid").length;
-  const reviewCount = paidBase.filter(needsReview).length;
+  const reviewCount =
+    statusFilter === "all" ? attentionFiltered.length : attentionFiltered.filter((d) => d.status === statusFilter).length;
   const agentReadyCount = paidBase.filter(agentReady).length;
-  // List-level review count (independent of any pill selection) — shown
-  // below the metrics row so admin always sees "what's waiting on me" for
-  // the visible month.
-  const reviewQueueCount = baseFiltered.filter(needsReview).length;
+  // "What's waiting on me" — every month, independent of any pill selection.
+  const reviewQueueCount = attentionDeals.length;
 
   const filters: { value: StatusFilter; label: string; count: number }[] = [
     { value: "all", label: "All", count: statusBase.length },
@@ -189,7 +206,7 @@ export default function AdminDealsPage() {
     { value: "all", label: "All", count: paidBase.length },
     { value: "paid", label: "Paid", count: paidCount },
     { value: "unpaid", label: "Unpaid", count: unpaidCount },
-    { value: "needs_review", label: "Needs review", count: reviewCount },
+    { value: "needs_review", label: "Needs attention", count: reviewCount },
     // Only once the agent has prepared something — no empty pill otherwise.
     ...(agentReadyCount > 0 || paidFilter === "agent_ready"
       ? [{ value: "agent_ready" as const, label: "Agent ready", count: agentReadyCount }]
@@ -248,7 +265,7 @@ export default function AdminDealsPage() {
           <StatCard label="Pending" value={String(queuePendingCount)} dot="bg-amber-500" sub="awaiting signature" />
           <StatCard label="Closed revenue" value={formatCents(closedRevenue)} sub="this window" />
           <StatCard label="Paid revenue" value={formatCents(paidRevenue)} dot="bg-emerald-500" sub="cash collected" />
-          <StatCard label="Outstanding" value={formatCents(outstanding)} dot="bg-amber-500" sub={`${reviewQueueCount} need review`} />
+          <StatCard label="Outstanding" value={formatCents(outstanding)} dot="bg-amber-500" sub={`${reviewQueueCount} need attention`} />
         </div>
 
         {/* Agent-proposed deals awaiting approval (v1 / MCP createDealDraft).
@@ -261,7 +278,8 @@ export default function AdminDealsPage() {
         <div className="flex flex-col sm:flex-row gap-3 items-start sm:items-end">
           <div className="grid gap-2">
             <Label htmlFor="deals-month">Deals from</Label>
-            <Select value={dealsMonth} onValueChange={(v) => setDealsMonth(v)}>
+            {/* "Needs attention" spans every month, so the picker is moot there. */}
+            <Select value={dealsMonth} onValueChange={(v) => setDealsMonth(v)} disabled={attentionView}>
               <SelectTrigger id="deals-month" className="w-auto min-w-[12rem] gap-2">
                 <Calendar className="size-4 shrink-0 text-muted-foreground" />
                 <SelectValue className="flex-1 text-left" />
@@ -279,7 +297,7 @@ export default function AdminDealsPage() {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search by client, brand, closer or invoice #..."
+              placeholder="Search by client, brand, email, closer or invoice #..."
               className="pl-9"
             />
           </div>
@@ -314,7 +332,7 @@ export default function AdminDealsPage() {
                 className="shrink-0 px-3"
                 title={
                   f.value === "needs_review"
-                    ? "Deals with invoice awaiting admin review"
+                    ? "Waiting on you, from every month: invoices to review and send, contracts that didn't go out, declined or expired contracts"
                     : f.value === "agent_ready"
                       ? "Invoice + contract prepared by the deal-prep agent — review and send"
                       : undefined
@@ -351,7 +369,11 @@ export default function AdminDealsPage() {
             </CardContent>
           </Card>
         ) : (
-          <RecentDealsTable deals={filtered} adminMode={true} title="Deals" />
+          <RecentDealsTable
+            deals={filtered}
+            adminMode={true}
+            title={attentionView ? "Needs attention — every month" : "Deals"}
+          />
         )}
       </div>
     </DashboardShell>

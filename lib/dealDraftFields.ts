@@ -44,6 +44,16 @@ export const DEAL_DRAFT_STATUSES: DealStatus[] = [
 const SETTER_TIERS: SetterTierLetter[] = ["A", "B", "C", "D"];
 export const MAX_DEAL_VALUE_CENTS = 10_000_000 * 100;
 
+/**
+ * Closer portal: a deal needs its value once it reaches the admin queue
+ * (closed / pending_signature — the invoice is generated from it). A deal
+ * still in flight (follow-up, rescheduled, not closed) can be saved without
+ * one and get it when it closes.
+ */
+export function dealValueRequired(status: DealStatus): boolean {
+  return status === "closed" || status === "pending_signature";
+}
+
 export type FieldsResult = { ok: true; value: DealDraftFields } | { ok: false; error: string };
 
 function text(raw: unknown, max: number): string | null {

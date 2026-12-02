@@ -1,19 +1,25 @@
 export const dynamic = "force-dynamic";
-// A status→closed transition auto-marks "showed" and runs the best-effort GHL
-// attendance push + CRM funnel sync, whose round-trips can take a few seconds.
+// A status→closed transition generates the deal's paperwork in the request;
+// the GHL attendance push + funnel sync run in the background.
 export const maxDuration = 30;
 
 import { NextResponse } from "next/server";
+import { waitUntil } from "@vercel/functions";
 import { getCloserOnlyFromSession } from "@/lib/closerGuards";
 import { readDealsByCloser, findDeal, deleteDeal, updateDeal, sanitizeCcEmails, type DealStatus } from "@/lib/deals";
 import { setEventAttendance } from "@/lib/eventAttendance";
 import { bestEffortPushAttendanceToGhl } from "@/lib/attendanceSync";
-import { bestEffortSyncShowedDidntClose } from "@/lib/ghlCrmSync";
-import { snapshotDealForGhl, scheduleDeletedDealGhlSync } from "@/lib/ghlDealSync";
+import { snapshotDealForGhl, scheduleDeletedDealGhlSync, scheduleDealGhlSync } from "@/lib/ghlDealSync";
 import { getDealInvoiceStatuses, syncDealInvoiceEmail } from "@/lib/dealInvoices";
 import { getDealContractStatuses } from "@/lib/dealContracts";
-import { ensureDealPaperwork } from "@/lib/dealPaperwork";
+import { ensureDealPaperwork, dealPaperworkWasSent } from "@/lib/dealPaperwork";
 import { scheduleDealPrepSync } from "@/lib/dealPrep";
+import { isValidEmail } from "@/lib/invoice/email";
+import { dealValueRequired } from "@/lib/dealDraftFields";
+import { sendPushToAllAdmins } from "@/lib/pushNotifications";
+
+/** Statuses that put a deal in the admin's Deal queue. */
+const isQueueStatus = (s: DealStatus) => s === "closed" || s === "pending_signature";
 
 export async function GET() {
   // Closer-only: setters share the c_sess cookie but have no deals surface.
@@ -96,41 +102,49 @@ export async function PATCH(request: Request) {
       changes.status = s as "closed" | "not_closed" | "pending_signature" | "rescheduled" | "follow_up";
     }
     if (body.notes !== undefined) changes.notes = body.notes ? String(body.notes).trim() : null;
-    if (body.clientEmail !== undefined) changes.clientEmail = body.clientEmail ? String(body.clientEmail).trim() : null;
+    if (body.clientEmail !== undefined) {
+      const email = body.clientEmail ? String(body.clientEmail).trim() : "";
+      if (email && !isValidEmail(email)) {
+        return NextResponse.json({ error: "Invalid client email" }, { status: 400 });
+      }
+      changes.clientEmail = email || null;
+    }
     if (body.paymentType !== undefined) changes.paymentType = String(body.paymentType).trim() || "local";
     if (body.brandName !== undefined) changes.brandName = body.brandName ? String(body.brandName).trim() : null;
     if (body.website !== undefined) changes.website = body.website ? String(body.website).trim() : null;
     if (body.additionalCcEmails !== undefined) changes.additionalCcEmails = sanitizeCcEmails(body.additionalCcEmails);
 
-    // Auto-show: if changing to closed and deal has a calendar link, mark as showed
-    const autoShow = changes.status === "closed" && !!deal.googleEventId && !changes.showStatus;
+    // A deal in the admin queue is invoiced from its value. The form checks
+    // this, but a follow-up can be saved without a value — so closing one must
+    // not depend on the browser (it would land in the queue with no invoice).
+    if (
+      (changes.status !== undefined || changes.dealValue !== undefined) &&
+      dealValueRequired(changes.status ?? deal.status) &&
+      (changes.dealValue ?? deal.dealValue) <= 0
+    ) {
+      return NextResponse.json({ error: "Deal value must be greater than 0" }, { status: 400 });
+    }
+
+    // Once the invoice or a contract has gone to the client, the deal is the
+    // admin's: pulling it back to an in-flight status would hide it from the
+    // Deal queue and make it deletable here — sent / signed paperwork and all.
+    const wasInQueue = isQueueStatus(deal.status);
+    if (changes.status && wasInQueue && !isQueueStatus(changes.status) && (await dealPaperworkWasSent(id))) {
+      return NextResponse.json(
+        { error: "This deal's invoice or contract was already sent to the client — ask an admin to change its status." },
+        { status: 409 }
+      );
+    }
+
+    // Auto-show on the transition INTO closed (not on every re-save): a
+    // calendar-linked deal that closed means the lead showed. Decided here,
+    // from the stored status — the edit form re-sends every field, so nothing
+    // it sends may switch this off.
+    const becameClosed = changes.status === "closed" && !wasInQueue;
+    const autoShow = becameClosed && !!deal.googleEventId && changes.showStatus !== "no_show";
     if (autoShow) changes.showStatus = "showed";
 
     await updateDeal(id, changes);
-
-    // Side effects AFTER the deal write, best-effort and parallel: a failed
-    // attendance/GHL round-trip must not 500 an update that already landed
-    // (the resulting retry is what used to duplicate work), and the two GHL
-    // syncs are independent of each other.
-    if (autoShow && deal.googleEventId) {
-      try {
-        await setEventAttendance(deal.googleEventId, deal.closerId, "showed");
-      } catch (err) {
-        console.error("[closer/deals PATCH] attendance write failed:", err);
-      }
-      await Promise.allSettled([
-        bestEffortPushAttendanceToGhl({
-          googleEventId: deal.googleEventId,
-          dashboardStatus: "showed",
-        }),
-        // Advance the GHL lead to "Showed didn't close" (tag + pipeline stage).
-        bestEffortSyncShowedDidntClose({
-          googleEventId: deal.googleEventId,
-          leadName: deal.clientName,
-          dealValueCents: changes.dealValue ?? deal.dealValue,
-        }),
-      ]);
-    }
 
     // Sync email to linked invoice when clientEmail changes
     if (changes.clientEmail !== undefined) await syncDealInvoiceEmail(id, changes.clientEmail);
@@ -138,10 +152,45 @@ export async function PATCH(request: Request) {
     const updated = await findDeal(id);
 
     // A transition to closed lands the deal in the admin review queue —
-    // backfill the invoice/contract records createDealAction would have
-    // generated had the deal been created closed (best-effort, idempotent).
+    // backfill the invoice/contract records it would have got had it been
+    // created closed (best-effort, idempotent). BEFORE the GHL work: paperwork
+    // is what the admin acts on next.
     if (updated && changes.status === "closed") {
       await ensureDealPaperwork(updated, session.closerId);
+    }
+
+    // Side effects AFTER the deal write and best-effort: a failed attendance
+    // or GHL round-trip must never fail an update that already landed. GHL
+    // runs in the background (429 backoff must not hold the closer's save).
+    if (autoShow && deal.googleEventId) {
+      try {
+        await setEventAttendance(deal.googleEventId, deal.closerId, "showed");
+      } catch (err) {
+        console.error("[closer/deals PATCH] attendance write failed:", err);
+      }
+      waitUntil(bestEffortPushAttendanceToGhl({ googleEventId: deal.googleEventId, dashboardStatus: "showed" }));
+    }
+    if (becameClosed) {
+      // The lead to "Showed didn't close" (tag + stage + value) — recorded, and
+      // retried by the deal's later syncs if GHL is unreachable now.
+      scheduleDealGhlSync(id, "deal closed", { edge: "showed" });
+      try {
+        await sendPushToAllAdmins({
+          title: `New Deal: ${updated?.clientName ?? deal.clientName}`,
+          body: `Closed deal worth $${((updated?.dealValue ?? deal.dealValue) / 100).toLocaleString()} needs review`,
+          url: "/dashboard/closers/deals",
+          tag: `deal-${id}`,
+        });
+      } catch (err) {
+        console.error("[closer/deals PATCH] Push failed:", err);
+      }
+    } else if (
+      (changes.dealValue !== undefined && changes.dealValue !== deal.dealValue) ||
+      (changes.clientEmail !== undefined && changes.clientEmail !== deal.clientEmail)
+    ) {
+      // Value / email feed the lead's "Proposal Value" + which contact the
+      // deal binds to (a no-op for a deal whose proposal was never sent).
+      scheduleDealGhlSync(id, "deal changed");
     }
     scheduleDealPrepSync(id, changes.status === "closed" ? "closed" : "deal changed");
 
@@ -185,6 +234,15 @@ export async function DELETE(request: Request) {
         error:
           "Closed and pending-signature deals can only be removed by an admin.",
       },
+      { status: 403 }
+    );
+  }
+  // Belt for a deal moved back in flight after its paperwork went out (an
+  // admin can do that): deleting it would take the sent invoice and any
+  // signed contract with it.
+  if (await dealPaperworkWasSent(id)) {
+    return NextResponse.json(
+      { error: "This deal's invoice or contract was already sent to the client — only an admin can remove it." },
       { status: 403 }
     );
   }

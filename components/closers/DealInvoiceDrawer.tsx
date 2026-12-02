@@ -19,6 +19,7 @@ import { CcChipsInput, useCcField } from "@/components/invoice/CcChipsInput";
 import { DiscountField } from "@/components/invoice/InvoiceChargesForm";
 import { InvoiceNotesFields } from "@/components/invoice/InvoiceNotesFields";
 import { DealAgentPrepPanel } from "@/components/closers/DealAgentPrepPanel";
+import { DealGhlSyncPanel } from "@/components/closers/DealGhlSyncPanel";
 import { calculateTotals, formatCurrencyValue } from "@/lib/invoice/validation";
 import { isValidEmail } from "@/lib/invoice/email";
 import type { DiscountDetails, InvoiceData, InvoiceItem, PaymentInfo, PaymentType } from "@/types/invoice";
@@ -27,6 +28,7 @@ import { cn } from "@/lib/utils";
 import { Badge, StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { DatePicker } from "@/components/ui/date-picker";
 import { dialogOverlayClass, dialogPanelClass } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -106,17 +108,21 @@ function Section({ title, aside, children }: { title: string; aside?: ReactNode;
 export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNotes, onClose }: Props) {
   const queryClient = useQueryClient();
   const { confirm, dialog } = useConfirm();
-  const { data: invoice, isLoading } = useDealInvoice(dealId);
+  const { data: invoice, isLoading, isError: invoiceLoadFailed, refetch: refetchInvoice } = useDealInvoice(dealId);
   const { data: contract } = useDealContract(dealId);
   const { data: additionalInvoices = [] } = useAdditionalInvoices(dealId);
   const { data: additionalContracts = [] } = useAdditionalContracts(dealId);
   const hasPendingContract = contract?.status === "pending";
-  const sendableAdditionalContracts = additionalContracts.filter(
+  // Unsigned contracts with a template. The ones not out yet go with every
+  // send; the ones the lead already holds a link for are re-issued only when
+  // the admin ticks "resend" — fixing an invoice must not void signing links.
+  const sendableContracts = [...(contract ? [contract] : []), ...additionalContracts].filter(
     (c) => c.status !== "signed" && !!c.contractTemplateId
   );
-  const canSendPrimaryContract = !!contract && contract.status !== "signed" && !!contract.contractTemplateId;
-  const totalSendableContracts =
-    (canSendPrimaryContract ? 1 : 0) + sendableAdditionalContracts.length;
+  const unsentContractCount = sendableContracts.filter((c) => c.status === "pending").length;
+  const outContractCount = sendableContracts.length - unsentContractCount;
+  const [resendContracts, setResendContracts] = useState(false);
+  const totalSendableContracts = unsentContractCount + (resendContracts ? outContractCount : 0);
   const canSendContract = totalSendableContracts > 0;
   const isSent = invoice?.status === "sent";
   const [invoiceData, setInvoiceDataRaw] = useState<InvoiceData | null>(null);
@@ -127,6 +133,8 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [addingContract, setAddingContract] = useState(false);
   const [deletingContractId, setDeletingContractId] = useState<string | null>(null);
+  const [deletingPrimary, setDeletingPrimary] = useState<"invoice" | "contract" | null>(null);
+  const [sendingContracts, setSendingContracts] = useState(false);
   // Which contract's preview/edit overlay is open, keyed by "primary" or an additional contract id
   const [previewingContractKey, setPreviewingContractKey] = useState<string | null>(null);
   // Which contract's template dropdown is open (same keying)
@@ -296,6 +304,36 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
     setMsg({ type: "success", text: "Loaded the agent's prepared invoices and contracts" });
   }, [dealId, dirty, queryClient]);
 
+  // A contract that is out for signature gets one quiet status check per
+  // drawer open: the webhook is the normal path, but a missed event would
+  // otherwise sit on "Awaiting Signature" until someone pressed refresh.
+  const autoCheckedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!dealId) return;
+    const open = [
+      ...(contract ? [{ key: `primary:${contract.id}`, body: { dealId }, c: contract }] : []),
+      ...additionalContracts.map((c) => ({ key: c.id, body: { additionalContractId: c.id }, c })),
+    ].filter(({ c }) => (c.status === "sent" || c.status === "viewed") && !!c.docusealSubmissionId);
+    for (const { key, body } of open) {
+      if (autoCheckedRef.current.has(key)) continue;
+      autoCheckedRef.current.add(key);
+      fetch("/api/admin/deal-contracts/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...body, auto: true }),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json) => {
+          if (!json?.data?.changed) return;
+          queryClient.invalidateQueries({ queryKey: ["deal-contract", dealId] });
+          queryClient.invalidateQueries({ queryKey: ["deal-additional-contracts", dealId] });
+          queryClient.invalidateQueries({ queryKey: ["admin-deals"] });
+          queryClient.invalidateQueries({ queryKey: ["deal-ghl-sync", dealId] });
+        })
+        .catch(() => {});
+    }
+  }, [dealId, contract, additionalContracts, queryClient]);
+
   // Esc from the drawer is handled by InvoiceDrawerShell (nesting-aware).
 
   if (!dealId) return null;
@@ -436,6 +474,136 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
     }
   };
 
+  /** Remove the deal's FIRST contract. With more contracts on the deal the
+   *  next one moves up; with none the slot becomes "No contract". */
+  const handleDeletePrimaryContract = async () => {
+    if (!dealId || !contract) return;
+    const wasSent = contract.status !== "pending";
+    const confirmed = await confirm({
+      title: "Delete this contract?",
+      description: [
+        wasSent ? "Its DocuSeal submission is archived and the signing link stops working." : null,
+        additionalContracts.length > 0 ? "The next contract becomes the deal's first contract." : "The deal will have no contract.",
+      ].filter(Boolean).join(" "),
+      destructive: true,
+      confirmText: "Delete",
+    });
+    if (!confirmed) return;
+    setDeletingPrimary("contract");
+    setMsg(null);
+    try {
+      if (previewingContractKey === "primary") setPreviewingContractKey(null);
+      if (changingTemplateKey === "primary") setChangingTemplateKey(null);
+      const res = await fetch(`/api/admin/deal-contracts?dealId=${dealId}`, { method: "DELETE" });
+      if (res.ok) {
+        queryClient.invalidateQueries({ queryKey: ["deal-contract", dealId] });
+        queryClient.invalidateQueries({ queryKey: ["deal-additional-contracts", dealId] });
+        queryClient.invalidateQueries({ queryKey: ["admin-deals"] });
+        setMsg({ type: "success", text: "Contract deleted" });
+      } else {
+        const json = await res.json().catch(() => ({}));
+        setMsg({ type: "error", text: json.error || "Failed to delete contract" });
+      }
+    } catch {
+      setMsg({ type: "error", text: "Failed to delete contract" });
+    } finally {
+      setDeletingPrimary(null);
+    }
+  };
+
+  /** Remove the deal's FIRST invoice — the next invoice takes its place. */
+  const handleDeletePrimaryInvoice = async () => {
+    const next = additionalInvoices[0];
+    if (!invoice || !next) return;
+    const confirmed = await confirm({
+      title: `Delete invoice #${invoice.invoiceNumber}?`,
+      description: [
+        isSent ? "It was already sent to the client — this removes our record and stored PDF." : null,
+        `Invoice #${next.invoiceNumber} becomes the deal's first invoice.`,
+      ].filter(Boolean).join(" "),
+      destructive: true,
+      confirmText: "Delete",
+    });
+    if (!confirmed) return;
+    setDeletingPrimary("invoice");
+    setMsg(null);
+    try {
+      const res = await fetch(`/api/admin/deal-invoices?id=${invoice.id}`, { method: "DELETE" });
+      if (res.ok) {
+        // Mirror the server locally: the promoted invoice's working copy
+        // (including edits not saved yet) becomes the primary tab.
+        const promoted =
+          (activeInvoiceId === next.id ? invoiceData : addlData.get(next.id)) ?? withTotals(next.invoiceData);
+        if (activeInvoiceId !== null && activeInvoiceId !== next.id && invoiceData) {
+          const editing = invoiceData;
+          setAddlData((prev) => { const m = new Map(prev); m.delete(next.id); m.set(activeInvoiceId, editing); return m; });
+        } else {
+          setAddlData((prev) => { const m = new Map(prev); m.delete(next.id); return m; });
+        }
+        primaryDataRef.current = promoted;
+        if (activeInvoiceId === null || activeInvoiceId === next.id) {
+          setInvoiceDataRaw(promoted);
+          const pt = promoted.details.paymentInfo?.paymentType;
+          setDrawerPaymentType(pt === "international" ? "international" : "local");
+          setActiveInvoiceId(null);
+        }
+        queryClient.invalidateQueries({ queryKey: ["deal-invoice", dealId] });
+        queryClient.invalidateQueries({ queryKey: ["deal-additional-invoices", dealId] });
+        queryClient.invalidateQueries({ queryKey: ["admin-deals"] });
+        setMsg({ type: "success", text: "Invoice deleted" });
+      } else {
+        const json = await res.json().catch(() => ({}));
+        setMsg({ type: "error", text: json.error || "Failed to delete invoice" });
+      }
+    } catch {
+      setMsg({ type: "error", text: "Failed to delete invoice" });
+    } finally {
+      setDeletingPrimary(null);
+    }
+  };
+
+  /** Send the contracts that are not out yet WITHOUT re-emailing the invoice
+   *  — after DocuSeal failed during a send, or a contract was replaced/added. */
+  const handleSendContractsOnly = async () => {
+    if (!dealId) return;
+    if (!isValidEmail(clientEmail)) {
+      setMsg({ type: "error", text: "A valid client email is required" });
+      return;
+    }
+    setSendingContracts(true);
+    setMsg(null);
+    try {
+      const res = await fetch("/api/admin/deal-contracts/send-pending", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dealId, email: clientEmail.trim() }),
+      });
+      const json = await res.json().catch(() => ({}));
+      const sentCount = Number(json.contractsSent ?? 0);
+      const failedCount = Number(json.contractsFailed ?? 0);
+      if (res.ok && sentCount > 0 && failedCount === 0) {
+        setMsg({ type: "success", text: `${sentCount} contract${sentCount === 1 ? "" : "s"} sent to ${clientEmail.trim()}` });
+      } else if (res.ok) {
+        setMsg({
+          type: "error",
+          text: `${sentCount} contract${sentCount === 1 ? "" : "s"} sent, ${failedCount} failed: ${json.contractError || "unknown error"}`,
+        });
+      } else {
+        setMsg({ type: "error", text: json.error || "Failed to send the contracts" });
+      }
+      queryClient.invalidateQueries({ queryKey: ["deal-contract", dealId] });
+      queryClient.invalidateQueries({ queryKey: ["deal-additional-contracts", dealId] });
+      queryClient.invalidateQueries({ queryKey: ["admin-deals"] });
+      queryClient.invalidateQueries({ queryKey: ["deal-ghl-sync", dealId] });
+    } catch {
+      setMsg({ type: "error", text: "Couldn't reach the server — check the contracts' status before trying again." });
+      queryClient.invalidateQueries({ queryKey: ["deal-contract", dealId] });
+      queryClient.invalidateQueries({ queryKey: ["deal-additional-contracts", dealId] });
+    } finally {
+      setSendingContracts(false);
+    }
+  };
+
   const handleDeleteAdditional = async (inv: AdditionalInvoiceRecord) => {
     const warning =
       inv.status === "sent"
@@ -517,15 +685,21 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
           })
         ),
       ]);
-      const allOk = saveResults.every((r) => r.ok);
+      const failed = saveResults.find((r) => !r.ok);
 
-      if (allOk) {
+      if (!failed) {
         setDirty(false);
         setMsg({ type: "success", text: finalAddl.size > 0 ? "All invoices saved" : "Invoice saved" });
         queryClient.invalidateQueries({ queryKey: ["deal-invoice", dealId] });
         if (finalAddl.size > 0) queryClient.invalidateQueries({ queryKey: ["deal-additional-invoices", dealId] });
+        // The save also writes the client email to the deal: the queue row —
+        // and the contract drawer's recipient, which is read from it — must
+        // not keep the old address.
+        queryClient.invalidateQueries({ queryKey: ["admin-deals"] });
+        queryClient.invalidateQueries({ queryKey: ["deal-ghl-sync", dealId] });
       } else {
-        setMsg({ type: "error", text: "Failed to save some invoices" });
+        const json = await failed.json().catch(() => ({}));
+        setMsg({ type: "error", text: json.error ? `Not everything was saved: ${json.error}` : "Failed to save some invoices" });
       }
     } catch {
       setMsg({ type: "error", text: "Failed to save" });
@@ -554,6 +728,16 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
     }
   };
 
+  // After a send that failed or never answered, show what the server actually
+  // has (sent count, contract statuses) so a retry is an informed one. Skipped
+  // over unsaved edits: the seeding effect only re-seeds a clean drawer.
+  const refreshAfterUncertainSend = () => {
+    queryClient.invalidateQueries({ queryKey: ["deal-invoice", dealId] });
+    queryClient.invalidateQueries({ queryKey: ["deal-contract", dealId] });
+    queryClient.invalidateQueries({ queryKey: ["deal-additional-contracts", dealId] });
+    queryClient.invalidateQueries({ queryKey: ["admin-deals"] });
+  };
+
   const handleSend = async () => {
     if (!invoice || !invoiceData || !isValidEmail(clientEmail)) {
       setMsg({ type: "error", text: "A valid client email is required" });
@@ -569,6 +753,8 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
     setSending(true);
     setMsg(null);
     const editSeqAtSend = editSeqRef.current;
+    // Until the request leaves the browser a failure means NOTHING was sent.
+    let requestSent = false;
     try {
       // Flush the active tab to its storage, then resolve primary + additional
       // data locally. The invoice JSON rides along on the send request (the
@@ -595,6 +781,8 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
       formData.append("invoiceData", JSON.stringify(primaryData));
       if (canSendContract) {
         formData.append("sendContract", "true");
+        // "all" also re-issues contracts already out (the admin ticked it).
+        formData.append("contractMode", resendContracts ? "all" : "pending");
       }
 
       const additionalIds: string[] = [];
@@ -608,6 +796,7 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
         formData.append("additionalInvoiceIds", JSON.stringify(additionalIds));
       }
 
+      requestSent = true;
       const res = await fetch("/api/admin/deal-invoices/send", { method: "POST", body: formData });
       const json = await res.json().catch(() => ({}));
       const invoiceCount = 1 + additionalIds.length;
@@ -617,7 +806,15 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
         const sentCount: number = Number(json.contractsSent ?? 0);
         const failedCount: number = Number(json.contractsFailed ?? 0);
         const contractNoun = (n: number) => (n === 1 ? "contract" : "contracts");
-        if (sentCount > 0 && failedCount === 0) {
+        setResendContracts(false);
+        if (json.dbUpdateErrors) {
+          // The email went out but our record of it didn't save: resending
+          // would email the client twice.
+          setMsg({
+            type: "error",
+            text: `${invoiceLabel} sent to ${clientEmail}, but it couldn't be marked as sent here. Don't send it again — reload the deal in a minute, and save it if it still shows as a draft.`,
+          });
+        } else if (sentCount > 0 && failedCount === 0) {
           setMsg({
             type: "success",
             text: `${invoiceLabel} & ${sentCount} ${contractNoun(sentCount)} sent to ${clientEmail}`,
@@ -625,10 +822,10 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
         } else if (sentCount > 0 && failedCount > 0) {
           setMsg({
             type: "error",
-            text: `${invoiceLabel} sent. ${sentCount} ${contractNoun(sentCount)} sent, ${failedCount} failed: ${json.contractError || "see console"}`,
+            text: `${invoiceLabel} sent. ${sentCount} ${contractNoun(sentCount)} sent, ${failedCount} failed: ${json.contractError || "unknown error"}. Use "Send contracts only" to retry without re-emailing the invoice.`,
           });
         } else if (failedCount > 0) {
-          setMsg({ type: "error", text: `${invoiceLabel} sent, but contracts failed: ${json.contractError || "see console"}` });
+          setMsg({ type: "error", text: `${invoiceLabel} sent, but the contracts failed: ${json.contractError || "unknown error"}. Use "Send contracts only" to retry without re-emailing the invoice.` });
         } else {
           setMsg({ type: "success", text: `${invoiceLabel} sent to ${clientEmail}` });
         }
@@ -639,11 +836,23 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
         queryClient.invalidateQueries({ queryKey: ["admin-deals"] });
         queryClient.invalidateQueries({ queryKey: ["admin-deal-queue-metrics"] });
         queryClient.invalidateQueries({ queryKey: ["closer-deals"] });
+        queryClient.invalidateQueries({ queryKey: ["deal-ghl-sync", dealId] });
       } else {
         setMsg({ type: "error", text: json.error || "Failed to send" });
+        refreshAfterUncertainSend();
       }
     } catch {
-      setMsg({ type: "error", text: "Failed to send" });
+      if (!requestSent) {
+        // Building the PDFs failed — nothing left the browser.
+        setMsg({ type: "error", text: "Couldn't prepare the invoice PDF, so nothing was sent. Check the invoice (logo, line items) and try again." });
+        return;
+      }
+      // No answer is not "not sent": the request may have gone through.
+      setMsg({
+        type: "error",
+        text: "No answer from the server — the proposal may still have gone out. Check \"Sent\" below before sending again.",
+      });
+      refreshAfterUncertainSend();
     } finally {
       setSending(false);
     }
@@ -728,11 +937,44 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
         </Button>
         {dirty && <span className="ml-auto text-xs font-medium text-amber-600 dark:text-amber-400">Unsaved changes</span>}
       </div>
+      {/* Contracts the lead already holds a link for are left alone unless
+          the admin asks: re-issuing voids the old link and emails a new one. */}
+      {outContractCount > 0 && (
+        <label className="flex cursor-pointer items-start gap-2 text-xs text-muted-foreground">
+          <Checkbox
+            checked={resendContracts}
+            onCheckedChange={(v) => setResendContracts(v === true)}
+            disabled={sending}
+            className="mt-0.5"
+          />
+          <span>
+            Also resend the {outContractCount === 1 ? "contract" : `${outContractCount} contracts`} already sent
+            <span className="block">The current signing {outContractCount === 1 ? "link is" : "links are"} replaced with {outContractCount === 1 ? "a new one" : "new ones"}.</span>
+          </span>
+        </label>
+      )}
+      {isSent && unsentContractCount > 0 && (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={handleSendContractsOnly}
+          disabled={sending || sendingContracts || !clientEmail.trim()}
+          className="w-full"
+          title="Sends the contracts that aren't out yet, without emailing the invoice again"
+        >
+          {sendingContracts ? <Loader2 className="animate-spin" /> : <FileSignature />}
+          {sendingContracts
+            ? "Sending..."
+            : unsentContractCount === 1
+              ? "Send contract only"
+              : `Send ${unsentContractCount} contracts only`}
+        </Button>
+      )}
       <Button
         type="button"
         size="lg"
         onClick={handleSend}
-        disabled={sending || !clientEmail.trim()}
+        disabled={sending || sendingContracts || !clientEmail.trim()}
         className="w-full"
       >
         {sending ? <Loader2 className="animate-spin" /> : <Send />}
@@ -761,7 +1003,7 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
         }
         onClose={onClose}
         dirty={dirty}
-        busy={sending}
+        busy={sending || sendingContracts}
         preview={invoiceData ? withRecipientEmail(invoiceData, clientEmail) : null}
         footer={footer}
       >
@@ -772,12 +1014,23 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
         )}
 
         {!isLoading && !invoice && (
-          <p className="text-sm text-muted-foreground text-center py-12">No invoice found for this deal</p>
+          invoiceLoadFailed ? (
+            <div className="space-y-3 py-12 text-center">
+              <p className="text-sm font-medium text-destructive">Couldn&apos;t load this deal&apos;s invoice.</p>
+              <Button type="button" variant="outline" size="sm" onClick={() => refetchInvoice()}>
+                <RefreshCw />
+                Retry
+              </Button>
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground text-center py-12">No invoice found for this deal</p>
+          )
         )}
 
         {invoiceData && (
           <div className="space-y-4">
             <DealAgentPrepPanel dealId={dealId} invoiceSent={isSent} onPrepared={handleAgentPrepared} />
+            <DealGhlSyncPanel dealId={dealId} offerFirstSync={isSent} />
 
             {/* Mismatch warning — primary invoice only */}
             {activeInvoiceId === null && mismatch && (
@@ -813,10 +1066,28 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
                 aria-label="Invoices"
                 className={cn("w-full flex-wrap justify-start", SEGMENT_TRACK)}
               >
-                <ToggleGroupItem value={PRIMARY_TAB} className={SEGMENT_ITEM}>
-                  #{invoice?.invoiceNumber}
-                  <span className={cn("inline-block size-1.5 rounded-full", isSent ? "bg-emerald-500" : "bg-amber-500")} />
-                </ToggleGroupItem>
+                <div className="relative flex items-center">
+                  <ToggleGroupItem value={PRIMARY_TAB} className={cn(SEGMENT_ITEM, additionalInvoices.length > 0 && "pr-8")}>
+                    #{invoice?.invoiceNumber}
+                    <span className={cn("inline-block size-1.5 rounded-full", isSent ? "bg-emerald-500" : "bg-amber-500")} />
+                  </ToggleGroupItem>
+                  {/* The first invoice can go once another one can take its
+                      place — a deal in the queue always keeps one. */}
+                  {additionalInvoices.length > 0 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      onClick={(e) => { e.stopPropagation(); handleDeletePrimaryInvoice(); }}
+                      disabled={deletingPrimary === "invoice" || sending}
+                      className="absolute inset-y-0 right-1 my-auto size-5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                      title="Delete invoice — the next one becomes the first"
+                      aria-label={`Delete invoice ${invoice?.invoiceNumber ?? ""}`}
+                    >
+                      {deletingPrimary === "invoice" ? <Loader2 className="size-3 animate-spin" /> : <X className="size-3" />}
+                    </Button>
+                  )}
+                </div>
                 {additionalInvoices.map((inv) => (
                   <div key={inv.id} className="relative flex items-center">
                     <ToggleGroupItem value={inv.id} className={cn(SEGMENT_ITEM, "pr-8")}>
@@ -980,6 +1251,14 @@ export function DealInvoiceDrawer({ dealId, dealValue, dealPaymentType, dealNote
                   setChangingTemplateKey(v ? "primary" : null)
                 }
                 queryClient={queryClient}
+                // The first contract can be removed like any other (not once
+                // signed): the next one moves up, or the deal has none.
+                onDelete={
+                  contract && contract.status !== "signed" && (!!contract.contractTemplateId || additionalContracts.length > 0)
+                    ? handleDeletePrimaryContract
+                    : undefined
+                }
+                deleting={deletingPrimary === "contract"}
                 label="Contract"
               />
               {additionalContracts.map((ac, idx) => (
@@ -1139,6 +1418,8 @@ function ContractSection({
         // Roll back optimistic state so UI matches server; admin can retry Edit
         setDocusealIdOverride(null);
         console.error("[ContractSection] Failed to persist override:", res.status);
+        // Without the saved pointer the BASE template would go out — say so.
+        toastError("Your contract edits weren't linked to this deal — reopen the contract editor and close it again before sending.");
         return;
       }
       if (additionalContractId) {
@@ -1149,6 +1430,7 @@ function ContractSection({
     } catch (err) {
       setDocusealIdOverride(null);
       console.error("[ContractSection] Override PATCH threw:", err);
+      toastError("Your contract edits weren't linked to this deal — reopen the contract editor and close it again before sending.");
     }
   }
 
@@ -1175,9 +1457,12 @@ function ContractSection({
         }
         setChangingTemplate(false);
         setDocusealIdOverride(null); // Reset clone override when template changes
+      } else {
+        const json = await res.json().catch(() => ({}));
+        toastError(typeof json?.error === "string" ? json.error : "Couldn't change the contract template. Try again.");
       }
     } catch {
-      // ignore
+      toastError("Couldn't change the contract template. Check your connection and try again.");
     } finally {
       setSaving(false);
     }
@@ -1259,15 +1544,22 @@ function ContractSection({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(additionalContractId ? { additionalContractId } : { dealId }),
       });
+      const json = await res.json().catch(() => ({}));
       if (res.ok) {
         if (additionalContractId) {
           queryClient.invalidateQueries({ queryKey: ["deal-additional-contracts", dealId] });
         } else {
           queryClient.invalidateQueries({ queryKey: ["deal-contract", dealId] });
         }
+        // The queue row and the GHL panel follow the refreshed status.
+        queryClient.invalidateQueries({ queryKey: ["admin-deals"] });
+        queryClient.invalidateQueries({ queryKey: ["deal-ghl-sync", dealId] });
+        if (json?.data?.note) toastError(json.data.note);
+      } else {
+        toastError(typeof json?.error === "string" ? json.error : "Couldn't refresh the status from DocuSeal. Try again.");
       }
     } catch {
-      // ignore
+      toastError("Couldn't refresh the status from DocuSeal. Check your connection and try again.");
     } finally {
       setSyncing(false);
     }
@@ -1440,7 +1732,7 @@ function ContractSection({
             <span className="text-sm font-medium text-foreground">{label}</span>
           </div>
           <div className="flex items-center gap-1">
-            {hasPendingContract && (
+            {hasPendingContract && !!contract?.contractTemplateId && (
               <Badge variant="outline" className="gap-1.5 font-medium">
                 <span className="size-1.5 rounded-full bg-amber-500" />
                 Will send with invoice
@@ -1493,7 +1785,7 @@ function ContractSection({
         ) : (
           <div className="flex items-center justify-between gap-2">
             <p className="text-xs text-foreground">
-              {currentTemplate ? currentTemplate.name : contract ? "Template selected" : "No contract template"}
+              {currentTemplate ? currentTemplate.name : contract?.contractTemplateId ? "Template selected" : "No contract"}
             </p>
             <Button variant="link" size="xs" onClick={() => setChangingTemplate(true)} className="px-0">
               {contract ? "Change" : "Select template"}

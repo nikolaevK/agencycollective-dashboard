@@ -1,5 +1,6 @@
 import { getDb, ensureMigrated } from "./db";
 import type { Row } from "@libsql/client";
+import { aggregateContractStatus } from "./dealContractRules";
 
 export type DealContractStatus = "pending" | "sent" | "viewed" | "signed" | "expired" | "declined";
 
@@ -112,8 +113,11 @@ export async function updateDealContract(
     docusealTemplateOverrideId?: number | null;
     clientEmail?: string | null;
     contractTemplateId?: string | null;
-  }
-): Promise<void> {
+  },
+  /** `unlessSigned`: skip the write when the row is signed by now (a send
+   *  that raced a signature must never turn a signed contract back to sent). */
+  opts: { unlessSigned?: boolean } = {}
+): Promise<boolean> {
   const fields: string[] = [];
   const args: (string | number | null)[] = [];
 
@@ -128,13 +132,15 @@ export async function updateDealContract(
   if (changes.docusealTemplateOverrideId !== undefined) { fields.push("docuseal_template_override_id = ?"); args.push(changes.docusealTemplateOverrideId); }
   if (changes.clientEmail !== undefined) { fields.push("client_email = ?"); args.push(changes.clientEmail); }
 
-  if (fields.length === 0) return;
+  if (fields.length === 0) return false;
   fields.push("updated_at = datetime('now')");
   args.push(id);
 
   await ensureMigrated();
   const db = getDb();
-  await db.execute({ sql: `UPDATE deal_contracts SET ${fields.join(", ")} WHERE id = ?`, args });
+  const guard = opts.unlessSigned ? " AND status != 'signed'" : "";
+  const result = await db.execute({ sql: `UPDATE deal_contracts SET ${fields.join(", ")} WHERE id = ?${guard}`, args });
+  return (result.rowsAffected ?? 0) > 0;
 
 }
 
@@ -146,37 +152,53 @@ export async function deleteDealContract(id: string): Promise<boolean> {
   return (result.rowsAffected ?? 0) > 0;
 }
 
-/** Batch fetch contract statuses for a list of deal IDs. */
+/**
+ * Batch fetch each deal's contract status — ONE status per deal across its
+ * primary AND additional contracts (aggregateContractStatus: any signed →
+ * signed, whichever slot it's in). A deal whose only contract is a pending
+ * row with no template ("No contract") has no entry. `signingUrl` is the
+ * first still-open contract's link; `hasUnsent` = a contract with a template
+ * is still waiting to go out.
+ */
 export async function getDealContractStatuses(
   dealIds: string[]
-): Promise<Record<string, { status: DealContractStatus; signingUrl: string | null }>> {
+): Promise<Record<string, { status: DealContractStatus; signingUrl: string | null; hasUnsent: boolean }>> {
   if (dealIds.length === 0) return {};
   const capped = dealIds.slice(0, 500);
   await ensureMigrated();
   const db = getDb();
   const placeholders = capped.map(() => "?").join(",");
-  // Covering-index lookup — same rationale as getDealInvoiceStatuses (see
-  // lib/dealInvoices.ts): answer from the index without touching rows that
-  // carry large TEXT/BLOB columns. Fallback covers a fresh DB where the
-  // index hasn't been created yet.
-  const cols = "deal_id, status, signing_url";
-  let result;
-  try {
-    result = await db.execute({
-      sql: `SELECT ${cols} FROM deal_contracts INDEXED BY idx_deal_contracts_deal_cover WHERE deal_id IN (${placeholders})`,
+  const cols = "deal_id, status, signing_url, contract_template_id";
+  // deal_id lookups through the per-table deal indexes; contract rows are
+  // small (no BLOBs), so reading the template id off the row is cheap.
+  const [primary, additional] = await Promise.all([
+    db.execute({ sql: `SELECT ${cols} FROM deal_contracts WHERE deal_id IN (${placeholders})`, args: capped }),
+    db.execute({
+      sql: `SELECT ${cols} FROM deal_additional_contracts WHERE deal_id IN (${placeholders}) ORDER BY sort_order ASC, created_at ASC`,
       args: capped,
-    });
-  } catch {
-    result = await db.execute({
-      sql: `SELECT ${cols} FROM deal_contracts WHERE deal_id IN (${placeholders})`,
-      args: capped,
-    });
-  }
-  const map: Record<string, { status: DealContractStatus; signingUrl: string | null }> = {};
-  for (const row of result.rows) {
-    map[String(row.deal_id)] = {
+    }),
+  ]);
+  // Primary first, then additionals in their order.
+  const byDeal = new Map<string, Array<{ status: DealContractStatus; signingUrl: string | null; contractTemplateId: string | null }>>();
+  for (const row of [...primary.rows, ...additional.rows]) {
+    const dealId = String(row.deal_id);
+    const list = byDeal.get(dealId) ?? [];
+    list.push({
       status: VALID_STATUSES.has(String(row.status)) ? (String(row.status) as DealContractStatus) : "pending",
       signingUrl: row.signing_url != null ? String(row.signing_url) : null,
+      contractTemplateId: row.contract_template_id != null ? String(row.contract_template_id) : null,
+    });
+    byDeal.set(dealId, list);
+  }
+  const map: Record<string, { status: DealContractStatus; signingUrl: string | null; hasUnsent: boolean }> = {};
+  for (const [dealId, contracts] of byDeal) {
+    const status = aggregateContractStatus(contracts);
+    if (!status) continue;
+    const open = contracts.find((c) => (c.status === "sent" || c.status === "viewed") && c.signingUrl);
+    map[dealId] = {
+      status,
+      signingUrl: open?.signingUrl ?? null,
+      hasUnsent: contracts.some((c) => c.status === "pending" && !!c.contractTemplateId),
     };
   }
   return map;

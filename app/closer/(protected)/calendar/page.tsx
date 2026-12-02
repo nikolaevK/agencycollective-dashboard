@@ -6,7 +6,7 @@ import { ChevronLeft, ChevronRight, UserRound, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { format, startOfWeek, endOfWeek, addWeeks } from "date-fns";
 import { GoogleConnectCard } from "@/components/closer/GoogleConnectCard";
-import { CalendarEventList, type CalendarEvent, type GhlSyncEntry, type LinkedDealInfo } from "@/components/closer/CalendarEventList";
+import { CalendarEventList, type CalendarEvent, type GhlSyncEntry, type LinkedDealInfo, type LinkDealLead } from "@/components/closer/CalendarEventList";
 import { LinkEventDealModal } from "@/components/closer/LinkEventDealModal";
 import { UnifiedDealForm } from "@/components/shared/UnifiedDealForm";
 import {
@@ -23,12 +23,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { DealPublic } from "@/components/closers/types";
 import type { AppointmentIndexEntry } from "@/lib/appointments";
+import { useToast } from "@/components/providers/ToastProvider";
 
 export default function CloserCalendarPage() {
   const [weekOffset, setWeekOffset] = useState(0);
   const [calendarFilter, setCalendarFilter] = useState("all");
   const [subFilter, setSubFilter] = useState<SubAccountFilterValue>("all");
-  const [linkingEvent, setLinkingEvent] = useState<CalendarEvent | null>(null);
+  const [linkingEvent, setLinkingEvent] = useState<{ event: CalendarEvent; lead: LinkDealLead } | null>(null);
+  const { toastError } = useToast();
   const [editingDealId, setEditingDealId] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
@@ -162,45 +164,71 @@ export default function CloserCalendarPage() {
       ? { eventTitle: evt.title, eventStart: evt.start, eventEnd: evt.end }
       : {};
 
-    if (showStatus === null) {
-      // No event coords on DELETE — the link row already exists from the
-      // prior PATCH that originally set the status. Keeps PII out of logs.
-      const res = await fetch(`/api/closer/attendance?eventId=${encodeURIComponent(eventId)}`, {
-        method: "DELETE",
-      });
-      if (res.ok) {
-        queryClient.invalidateQueries({ queryKey: ["team-attendance"] });
-        queryClient.invalidateQueries({ queryKey: ["closer-stats"] });
+    // A failed save used to just stop the spinner: the mark looked untouched
+    // and nothing said why. Every outcome is reported now — including the
+    // mark landing here while GHL didn't take it.
+    try {
+      const res =
+        showStatus === null
+          ? // No event coords on DELETE — the link row already exists from the
+            // prior PATCH that originally set the status. Keeps PII out of logs.
+            await fetch(`/api/closer/attendance?eventId=${encodeURIComponent(eventId)}`, { method: "DELETE" })
+          : await fetch("/api/closer/attendance", {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ eventId, showStatus, ...coords }),
+            });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toastError(
+          res.status === 401
+            ? "You're signed out — log in again to mark attendance."
+            : json.error || "Couldn't save the attendance mark. Try again."
+        );
+        return;
       }
-    } else {
-      const res = await fetch("/api/closer/attendance", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ eventId, showStatus, ...coords }),
-      });
-      if (res.ok) {
-        queryClient.invalidateQueries({ queryKey: ["team-attendance"] });
-        queryClient.invalidateQueries({ queryKey: ["closer-stats"] });
+      queryClient.invalidateQueries({ queryKey: ["team-attendance"] });
+      queryClient.invalidateQueries({ queryKey: ["closer-stats"] });
+      const sync = json.data?.sync ?? json.sync;
+      if (sync?.outcome === "out_of_sync") {
+        toastError("Saved here, but GHL's appointment didn't update — use Push on the event's sync chip to retry.");
+      } else if (json.data?.funnel === "failed") {
+        toastError("Marked as showed, but GHL's pipeline wasn't updated. Clear the mark and set it again to retry.");
       }
+    } catch {
+      toastError("Couldn't reach the server. Check your connection and try again.");
     }
   }
 
   async function handleResync(eventId: string, direction: "push" | "pull") {
     const evt = events.find((e) => e.id === eventId);
-    const res = await fetch("/api/closer/attendance/resync", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        eventId,
-        direction,
-        eventTitle: evt?.title ?? null,
-        eventStart: evt?.start ?? null,
-        eventEnd: evt?.end ?? null,
-      }),
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch("/api/closer/attendance/resync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          eventId,
+          direction,
+          eventTitle: evt?.title ?? null,
+          eventStart: evt?.start ?? null,
+          eventEnd: evt?.end ?? null,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toastError(json.error || `Couldn't ${direction} the attendance status. Try again.`);
+        return;
+      }
       queryClient.invalidateQueries({ queryKey: ["team-attendance"] });
       queryClient.invalidateQueries({ queryKey: ["closer-stats"] });
+      const outcome = json.data?.outcome;
+      if (outcome === "out_of_sync" || outcome === "ghl_unavailable") {
+        toastError("GHL didn't accept the update — the two are still out of sync. Try again in a moment.");
+      } else if (outcome === "needs_attribution") {
+        toastError("GHL's status couldn't be pulled: its assigned user doesn't match a closer here.");
+      }
+    } catch {
+      toastError("Couldn't reach the server. Check your connection and try again.");
     }
   }
 
@@ -425,7 +453,7 @@ export default function CloserCalendarPage() {
                 attendance={attendance}
                 ghlSync={syncMap}
                 appointments={setterAppointments}
-                onLinkDeal={(event) => setLinkingEvent(event)}
+                onLinkDeal={(event, lead) => setLinkingEvent({ event, lead })}
                 onAttendanceChange={handleAttendanceChange}
                 onResync={handleResync}
                 onEditDeal={(dealId) => setEditingDealId(dealId)}
@@ -439,10 +467,13 @@ export default function CloserCalendarPage() {
         {/* Link deal modal */}
         {linkingEvent && (
           <LinkEventDealModal
-            event={linkingEvent}
+            event={linkingEvent.event}
+            lead={linkingEvent.lead}
             onClose={() => {
               setLinkingEvent(null);
               queryClient.invalidateQueries({ queryKey: ["closer-deals"] });
+              // A closed deal marks its event "showed" server-side.
+              queryClient.invalidateQueries({ queryKey: ["team-attendance"] });
             }}
           />
         )}

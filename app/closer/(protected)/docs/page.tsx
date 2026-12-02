@@ -247,17 +247,17 @@ export default function CloserDocsPage() {
                 <span className="font-medium text-foreground">
                   No-show follow-ups
                 </span>{" "}
-                — events you personally marked No Show. Click any row to
-                see the lead&apos;s context (Google event, setter notes,
-                attendance history) and start a follow-up. Once they
+                — events you personally marked No Show, each with the
+                lead&apos;s context (setter, claim status, setter notes).
+                Read-only here: setters run the follow-ups. Once they
                 attend, mark them Showed and they recover from this list.
               </Bullet>
               <Bullet>
                 <span className="font-medium text-foreground">
                   Showed follow-ups
                 </span>{" "}
-                — same idea for events you marked Showed but haven&apos;t
-                yet converted to a deal.
+                — same idea for events you marked Showed, shown with the
+                linked deal when there is one.
               </Bullet>
             </ul>
           </SubSection>
@@ -480,8 +480,9 @@ export default function CloserDocsPage() {
                 &quot;Dashboard: X · GHL: Y&quot;.
               </Bullet>
               <Bullet>
-                <State tone="neutral">Syncing…</State>{" "}
-                — spinner during an in-flight click.
+                While a click is saving, the button you pressed shows a
+                spinner. If the mark saves here but GHL doesn&apos;t take
+                it, a message says so and the chip turns amber.
               </Bullet>
             </ul>
           </SubSection>
@@ -510,7 +511,16 @@ export default function CloserDocsPage() {
             <p>
               After either click the chip flips back to{" "}
               <State tone="success">Synced</State>{" "}
-              within a second or two.
+              within a second or two. If GHL doesn&apos;t accept the update
+              you&apos;ll get a message and the chip stays amber — try again
+              in a moment.
+            </p>
+            <p>
+              Marking <span className="font-medium text-foreground">Showed</span>{" "}
+              also moves the lead to &quot;Showed didn&apos;t close&quot; in
+              GHL. If that was a mis-click, switch to No Show or clear the
+              mark: the tag is removed and the lead goes back to the stage
+              it was in.
             </p>
           </SubSection>
           <SubSection title="When the chip doesn't appear">
@@ -533,11 +543,13 @@ export default function CloserDocsPage() {
           subtitle="/closer/new-deal"
         >
           <p>
-            Create a deal record from a Google Calendar event. The
-            preferred workflow is to use the{" "}
+            Enter a deal by hand. The preferred workflow is the{" "}
             <span className="font-medium text-foreground">Link as Deal</span>{" "}
-            button on the Calendar — it pre-fills everything. New Deal
-            covers the case when you want to enter a deal manually.
+            button on the Calendar: it ties the deal to the call (so the
+            setter is credited and attendance is marked) and pre-fills the
+            lead&apos;s name, email and closing date from what the event
+            card already knows. A deal entered here is not linked to a
+            calendar event.
           </p>
           <SubSection title="Required fields">
             <ul className="space-y-1.5 list-none pl-0">
@@ -550,12 +562,13 @@ export default function CloserDocsPage() {
                 <span className="font-medium text-foreground">
                   Deal value
                 </span>{" "}
-                (USD)
+                (USD) — required once the deal is closed; a follow-up or
+                rescheduled deal can be saved without one
               </Bullet>
               <Bullet>
                 <span className="font-medium text-foreground">Status</span>{" "}
-                — closed, not_closed, pending_signature, rescheduled, or
-                follow_up
+                — closed, not closed, rescheduled, or follow up. (Pending
+                signature is set automatically while a contract is out.)
               </Bullet>
             </ul>
           </SubSection>
@@ -567,9 +580,8 @@ export default function CloserDocsPage() {
               </Bullet>
               <Bullet>Industry, brand, website</Bullet>
               <Bullet>Closing date</Bullet>
-              <Bullet>Client email + additional CC emails (for invoice / contract sends)</Bullet>
+              <Bullet>Client email + additional CC emails — where the invoice and contract are sent. It can be added later, but the proposal can&apos;t go out without it</Bullet>
               <Bullet>Notes (free-form)</Bullet>
-              <Bullet>Google event link — when present, deals auto-mark Showed and the deal credits the setter who prepped the event (if they declared a tier)</Bullet>
               <Bullet>Payment type — local (Zelle / wire US) or international (SWIFT)</Bullet>
             </ul>
           </SubSection>
@@ -582,15 +594,24 @@ export default function CloserDocsPage() {
               </Bullet>
               <Bullet>
                 If a contract template matches the service category, a
-                DocuSeal submission is created and a signing URL becomes
-                available.
+                contract is prepared alongside it. Nothing is sent yet: an
+                admin reviews both and sends them to the client together.
               </Bullet>
               <Bullet>
-                Attendance is auto-marked Showed for the linked event (and
-                pushed to GHL if it&apos;s linked there too).
+                For a deal linked from the Calendar — or one you later edit
+                to closed — attendance is auto-marked Showed for its event
+                and pushed to GHL, and the lead moves to &quot;Showed
+                didn&apos;t close&quot; in GHL.
               </Bullet>
               <Bullet>
-                Admins get a push notification when a deal lands closed.
+                Admins get a push notification when a deal lands closed,
+                whether it was created closed or edited to closed.
+              </Bullet>
+              <Bullet>
+                Once the invoice or contract has gone to the client, the
+                deal belongs to the admin queue: you can still correct its
+                details, but you can&apos;t move it back to follow up or
+                delete it — ask an admin.
               </Bullet>
             </ul>
           </SubSection>
@@ -947,8 +968,9 @@ export default function CloserDocsPage() {
             </Step>
             <Step n={3}>
               If they closed: click <span className="font-medium text-foreground">Link as Deal</span>,
-              fill in deal value + status = closed. Invoice + contract are
-              auto-generated.
+              check the pre-filled name and email, fill in deal value +
+              status = closed. A draft invoice and contract are prepared
+              for the admin to review and send.
             </Step>
             <Step n={4}>
               If they no-showed: the event lands in your dashboard&apos;s

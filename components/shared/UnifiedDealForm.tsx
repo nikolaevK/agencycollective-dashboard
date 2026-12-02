@@ -10,6 +10,8 @@ import { parseServiceCategory, serializeServiceCategory } from "@/lib/serviceCat
 import { createDealAction } from "@/app/actions/closerDeals";
 import { SETTER_TIERS, SETTER_TIER_LABELS, type SetterTier } from "@/lib/appointmentRules";
 import type { CreatedDeal } from "@/lib/dealCreation";
+import { dealValueRequired } from "@/lib/dealDraftFields";
+import type { DealStatus } from "@/lib/deals";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DatePicker } from "@/components/ui/date-picker";
@@ -35,6 +37,9 @@ const ADMIN_DEAL_QUERY_KEYS = [
   "admin-all-deals-calendar",
   "admin-deals",
   "admin-deal-queue-metrics",
+  // The invoice drawer seeds its recipient from the deal's invoice — an
+  // edited client email must not reopen on the old address.
+  "deal-invoice",
 ];
 
 interface CreditOption {
@@ -76,6 +81,10 @@ interface UnifiedDealFormProps {
     id: string;
     title: string;
     date: string; // YYYY-MM-DD
+    /** The event's own start / end (ISO) — sent along so GHL can find an
+     *  event the calendar hasn't linked yet. */
+    start?: string;
+    end?: string;
   };
   readOnlyDate?: boolean;
   onSuccess?: () => void;
@@ -327,7 +336,9 @@ export function UnifiedDealForm({
         return;
       }
     }
-    if (status !== "not_closed") {
+    // A value is needed once the deal reaches the admin queue (it's invoiced
+    // from it); a follow-up or rescheduled deal can be saved without one.
+    if (dealValueRequired(status as DealStatus)) {
       const dv = parseFloat(dealValue) || 0;
       if (dv <= 0) {
         setError("Deal value must be greater than 0");
@@ -356,8 +367,10 @@ export function UnifiedDealForm({
 
     const serializedServices = serializeServiceCategory(selectedServices);
 
-    // Auto-show: closed + calendar-linked = showed
-    const autoShowStatus = status === "closed" && googleEventId ? "showed" : null;
+    // "Showed" for a calendar-linked deal that closes is decided by the server,
+    // on the transition into closed. This form must NOT send showStatus: it
+    // re-sends every field on each save, and doing so used to switch the
+    // server's attendance write + GHL sync off.
 
     setIsPending(true);
     try {
@@ -377,7 +390,6 @@ export function UnifiedDealForm({
         if (brandName) fd.set("brandName", brandName);
         if (website) fd.set("website", website);
         if (googleEventId) fd.set("googleEventId", googleEventId);
-        if (autoShowStatus) fd.set("showStatus", autoShowStatus);
         for (const addr of ccList) fd.append("additionalCcEmails", addr);
 
         const result = await createDealAction(fd);
@@ -399,6 +411,9 @@ export function UnifiedDealForm({
             eventId: calendarEvent?.id,
             eventTitle: clientName || calendarEvent?.title,
             eventDate: closingDate,
+            eventName: calendarEvent?.title,
+            eventStart: calendarEvent?.start,
+            eventEnd: calendarEvent?.end,
             dealValue: parseFloat(dealValue) || 0,
             serviceCategory: serializedServices,
             industry: industry || null,
@@ -420,6 +435,8 @@ export function UnifiedDealForm({
         queryClient.invalidateQueries({ queryKey: ["closer-stats"] });
         queryClient.invalidateQueries({ queryKey: ["calendar-events"] });
         queryClient.invalidateQueries({ queryKey: ["closer-deals"] });
+        // A closed deal marks its event "showed" server-side.
+        queryClient.invalidateQueries({ queryKey: ["team-attendance"] });
         onSuccess?.();
       } else if (adminCreate) {
         // Created closed: lands in the Deal queue with its draft invoice.
@@ -473,7 +490,6 @@ export function UnifiedDealForm({
         body.brandName = brandName || null;
         body.website = website || null;
         body.additionalCcEmails = ccList;
-        if (autoShowStatus) body.showStatus = autoShowStatus;
         if (showAdminTierFields) {
           // Empty string → null (clears tier on the deal so it pays $0
           // without disturbing the setter attribution). Admin sees the
@@ -639,6 +655,9 @@ export function UnifiedDealForm({
           placeholder="client@example.com"
           aria-label="Client Email"
         />
+        <p className="text-xs text-muted-foreground">
+          Where the invoice and contract are sent. It can be added later, but the proposal can&apos;t go out without it.
+        </p>
       </div>
 
       {/* Additional CCs */}
@@ -944,7 +963,7 @@ export function UnifiedDealForm({
         )}
         <Button
           type="submit"
-          disabled={isPending || !clientName.trim() || (status !== "not_closed" && !dealValue)}
+          disabled={isPending || !clientName.trim() || (dealValueRequired(status as DealStatus) && !dealValue)}
         >
           {isPending ? (
             <>

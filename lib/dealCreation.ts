@@ -3,7 +3,7 @@ import { waitUntil } from "@vercel/functions";
 import { findDeal, insertDeal, type DealRecord } from "./deals";
 import { setEventAttendance } from "./eventAttendance";
 import { bestEffortPushAttendanceToGhl } from "./attendanceSync";
-import { bestEffortSyncShowedDidntClose, bestEffortSyncActiveClient } from "./ghlCrmSync";
+import { scheduleDealGhlSync } from "./ghlDealSync";
 import { resolveSetterForEvent } from "./setterAttribution";
 import { ensureDealPaperwork } from "./dealPaperwork";
 import { findDealInvoiceByDealId, updateDealInvoice } from "./dealInvoices";
@@ -12,11 +12,13 @@ import type { DealDraftFields } from "./dealDraftFields";
 import { scheduleDealPrepSync } from "./dealPrep";
 
 // ---------------------------------------------------------------------------
-// Dashboard-side deal creation — the closer-portal semantics (setter credit,
-// paperwork, attendance + GHL) for deals created by a PERSON in the admin
-// dashboard: agent drafts on approval (lib/dealDraftApproval.ts) and deals an
-// admin enters directly from the Deal queue (createAdminDeal below). One
-// implementation, so the two paths can't drift apart.
+// Dashboard-side deal creation — setter credit, paperwork, attendance + GHL —
+// for EVERY deal a person creates: the closer portal (New Deal page and the
+// calendar's "Link as Deal"), agent drafts on approval
+// (lib/dealDraftApproval.ts) and deals an admin enters from the Deal queue
+// (createAdminDeal below). One implementation, so the paths can't drift apart
+// (they used to: the calendar path created no contract and never queued the
+// deal for the prep agent).
 // ---------------------------------------------------------------------------
 
 /**
@@ -89,7 +91,14 @@ export interface CreatedDeal {
  */
 export async function finishDealCreation(
   record: DealRecord,
-  opts: { actorId: string; invoiceSpec: InvoiceSpec | null }
+  opts: {
+    actorId: string;
+    invoiceSpec: InvoiceSpec | null;
+    /** The calendar event the deal was linked from (closer portal) — its real
+     *  title/start/end let GHL find an event the calendar hasn't discovered
+     *  yet, and the day anchors the attendance row to the call date. */
+    event?: { title: string | null; startTime: string | null; endTime: string | null; dateYmd: string | null };
+  }
 ): Promise<CreatedDeal> {
   const warnings: string[] = [];
   const closed = record.status === "closed";
@@ -118,36 +127,27 @@ export async function finishDealCreation(
   }
 
   if (closed) {
+    const coords = opts.event
+      ? { title: opts.event.title, startTime: opts.event.startTime, endTime: opts.event.endTime }
+      : undefined;
     if (deal.googleEventId) {
       try {
-        await setEventAttendance(deal.googleEventId, deal.closerId, "showed");
+        await setEventAttendance(deal.googleEventId, deal.closerId, "showed", opts.event?.dateYmd ?? null);
       } catch (err) {
         console.error("[finishDealCreation] attendance write failed:", err);
       }
+      // Background: the deal + paperwork already exist, and GHL latency (429
+      // backoff) must not hold the request open. Never throws.
+      waitUntil(
+        bestEffortPushAttendanceToGhl({ googleEventId: deal.googleEventId, dashboardStatus: "showed", ...(coords ?? {}) })
+      );
     }
-    // Same GHL stage logic as the admin deal PATCH: a deal that's already paid
-    // goes straight to "Active Client" — also running "Showed didn't close"
-    // would race GHL into a duplicate opportunity. A deal with no event still
-    // reaches its lead through a related deal / the client email.
-    const ghlLead = {
-      dealId: deal.id,
-      googleEventId: deal.googleEventId,
-      clientEmail: deal.clientEmail,
-      leadName: deal.clientName,
-      dealValueCents: deal.dealValue,
-    };
-    // Background: the deal + paperwork already exist, and GHL latency (429
-    // backoff) must not hold the admin's request open. Both never throw.
-    waitUntil(
-      Promise.allSettled([
-        deal.googleEventId
-          ? bestEffortPushAttendanceToGhl({ googleEventId: deal.googleEventId, dashboardStatus: "showed" })
-          : Promise.resolve(),
-        deal.paidStatus === "paid"
-          ? bestEffortSyncActiveClient(ghlLead)
-          : bestEffortSyncShowedDidntClose(ghlLead),
-      ])
-    );
+    // The funnel move, through the deal sync so a failed attempt is recorded
+    // and retried: a deal that's already paid goes straight to "Active Client"
+    // (also running "Showed didn't close" would race GHL into a duplicate
+    // opportunity). A deal with no event still reaches its lead through a
+    // related deal / the client email.
+    scheduleDealGhlSync(deal.id, "deal closed", { edge: deal.paidStatus === "paid" ? "paid" : "showed", coords });
   }
 
   scheduleDealPrepSync(deal.id, "closed");

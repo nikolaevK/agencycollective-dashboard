@@ -189,7 +189,7 @@ async function claimOverride(ref: ContractRef, cloneId: number): Promise<boolean
  * scope reset, contract deleted, or a lost clone race). Never a base template
  * or a copy another contract still uses. Best-effort: an orphan is clutter.
  */
-async function archiveClone(id: number | null): Promise<void> {
+export async function archiveClone(id: number | null): Promise<void> {
   if (id == null) return;
   try {
     await ensureMigrated();

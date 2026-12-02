@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { X, Send, ExternalLink, Loader2, FileSignature, CheckCircle2, AlertCircle, RefreshCw } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useDealContract } from "@/hooks/useDealContract";
+import { useAdditionalContracts } from "@/hooks/useAdditionalContracts";
 import { useEscapeKey } from "@/hooks/useEscapeKey";
 import { StatusBadge, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -33,6 +34,9 @@ const STATUS_INFO: Record<string, { label: string; tone: BadgeTone; icon: typeof
 
 export function DealContractDrawer({ dealId, clientEmail, onClose, isAdmin }: Props) {
   const { data: contract, isLoading } = useDealContract(dealId);
+  // The queue's badge speaks for ALL of a deal's contracts (any one signed =
+  // signed), so this drawer lists every one of them, not just the first.
+  const { data: additionalContracts = [] } = useAdditionalContracts(dealId);
   const [resending, setResending] = useState(false);
   const [resendError, setResendError] = useState<string | null>(null);
   const [resendSuccess, setResendSuccess] = useState<string | null>(null);
@@ -92,7 +96,9 @@ export function DealContractDrawer({ dealId, clientEmail, onClose, isAdmin }: Pr
     }
   }
 
-  async function handleSync() {
+  /** Re-pull a contract's status from DocuSeal — the first contract, or an
+   *  additional one by id — and report what the GHL re-mirror did. */
+  async function handleSync(additionalContractId?: string) {
     if (!dealId) return;
     setSyncing(true);
     setSyncMessage(null);
@@ -100,22 +106,31 @@ export function DealContractDrawer({ dealId, clientEmail, onClose, isAdmin }: Pr
       const res = await fetch("/api/admin/deal-contracts/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dealId }),
+        body: JSON.stringify(additionalContractId ? { additionalContractId } : { dealId }),
       });
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setSyncMessage(json.error || "Sync failed");
         return;
       }
-      if (json.data?.changed) {
-        setSyncMessage(`Status updated: ${json.data.previousStatus} → ${json.data.currentStatus}`);
-        queryClient.invalidateQueries({ queryKey: ["deal-contract", dealId] });
-        queryClient.invalidateQueries({ queryKey: ["closer-deals"] });
-        queryClient.invalidateQueries({ queryKey: ["admin-all-deals"] });
-        queryClient.invalidateQueries({ queryKey: ["admin-deals"] });
-      } else {
-        setSyncMessage("Already up to date");
-      }
+      const data = json.data ?? {};
+      const parts: string[] = [
+        data.note
+          ? data.note
+          : data.changed
+            ? `Status updated: ${data.previousStatus} → ${data.currentStatus}`
+            : "Already up to date",
+      ];
+      // `ghl` is absent while the GHL update is still running in the background.
+      if (data.ghl?.state === "synced") parts.push("GHL updated");
+      else if (data.ghl?.state === "not_in_ghl") parts.push("lead not found in GHL");
+      else if (data.ghl?.state === "failed") parts.push(`GHL update failed${data.ghl.detail ? ` (${data.ghl.detail})` : ""}`);
+      setSyncMessage(parts.join(" · "));
+      queryClient.invalidateQueries({ queryKey: ["deal-contract", dealId] });
+      queryClient.invalidateQueries({ queryKey: ["deal-additional-contracts", dealId] });
+      queryClient.invalidateQueries({ queryKey: ["closer-deals"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-all-deals"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-deals"] });
     } catch {
       setSyncMessage("Network error");
     } finally {
@@ -262,7 +277,7 @@ export function DealContractDrawer({ dealId, clientEmail, onClose, isAdmin }: Pr
                     )}
                     <Button
                       variant="outline"
-                      onClick={handleSync}
+                      onClick={() => handleSync()}
                       disabled={syncing}
                     >
                       {syncing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
@@ -276,6 +291,68 @@ export function DealContractDrawer({ dealId, clientEmail, onClose, isAdmin }: Pr
                 </div>
               )}
             </>
+          )}
+
+          {/* The deal's other contracts — any of them being signed settles
+              the deal, so they're shown with their own status and link. */}
+          {additionalContracts.length > 0 && (
+            <div className="space-y-3 border-t pt-4">
+              <p className="text-xs font-medium text-muted-foreground">Other contracts on this deal</p>
+              {additionalContracts.map((ac, i) => {
+                const info = STATUS_INFO[ac.status] ?? STATUS_INFO.pending;
+                return (
+                  <Card key={ac.id}>
+                    <CardContent className="space-y-2 p-4 md:p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-sm font-medium text-foreground">Contract {i + 2}</span>
+                        <StatusBadge tone={info.tone}>{info.label}</StatusBadge>
+                      </div>
+                      {ac.sentAt && (
+                        <p className="text-xs text-muted-foreground">Sent {new Date(ac.sentAt).toLocaleDateString()}</p>
+                      )}
+                      {ac.signedAt && (
+                        <p className="text-xs text-emerald-600 dark:text-emerald-400">
+                          Signed {new Date(ac.signedAt).toLocaleDateString()}
+                        </p>
+                      )}
+                      {ac.signingUrl && ac.status !== "signed" && ac.status !== "pending" && (
+                        <a
+                          href={ac.signingUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground underline-offset-4 hover:underline"
+                        >
+                          <ExternalLink className="size-3.5 text-muted-foreground" />
+                          Open signing page
+                        </a>
+                      )}
+                      {ac.documentUrls?.map((url, d) => (
+                        <a
+                          key={d}
+                          href={url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center gap-1.5 text-sm font-medium text-foreground underline-offset-4 hover:underline"
+                        >
+                          <ExternalLink className="size-3.5 text-muted-foreground" />
+                          Signed document {d + 1}
+                        </a>
+                      ))}
+                      {isAdmin && ac.docusealSubmissionId && (
+                        <Button variant="outline" size="sm" onClick={() => handleSync(ac.id)} disabled={syncing}>
+                          {syncing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                          Sync Status
+                        </Button>
+                      )}
+                    </CardContent>
+                  </Card>
+                );
+              })}
+              {!contract && syncMessage && <p className="text-xs text-muted-foreground">{syncMessage}</p>}
+              <p className="text-xs text-muted-foreground">
+                Resend, replace or delete these from the deal&apos;s invoice drawer.
+              </p>
+            </div>
           )}
         </div>
       </div>

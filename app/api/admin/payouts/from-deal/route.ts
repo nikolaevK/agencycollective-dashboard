@@ -11,7 +11,7 @@ import {
 } from "@/lib/payouts";
 import type { PayDistributed, PayoutRecord, SplitParty } from "@/lib/payouts";
 import { findDeal } from "@/lib/deals";
-import { findDealContractByDealId } from "@/lib/dealContracts";
+import { findDealContractByDealId, getDealContractStatuses } from "@/lib/dealContracts";
 import { findAdditionalContractsByDealId } from "@/lib/dealAdditionalContracts";
 import {
   findDealInvoiceByDealId,
@@ -94,7 +94,11 @@ export async function POST(request: Request) {
     }
     const contract = await findDealContractByDealId(dealId);
     const contractSigned = contract?.status === "signed";
-    if (!contractSigned && deal.paidStatus !== "paid") {
+    // ANY of the deal's contracts being signed makes it importable — the lead
+    // may have signed the second one (same rule as the picker's list).
+    const anySigned =
+      contractSigned || (await getDealContractStatuses([dealId]))[dealId]?.status === "signed";
+    if (!anySigned && deal.paidStatus !== "paid") {
       return NextResponse.json(
         { error: "Deal contract is not signed and the deal is not marked paid" },
         { status: 400 }

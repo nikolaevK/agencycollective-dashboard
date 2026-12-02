@@ -77,6 +77,11 @@ export interface CalendarEvent {
   calendarName?: string;
 }
 
+export interface LinkDealLead {
+  name: string | null;
+  email: string | null;
+}
+
 export interface LinkedDealInfo {
   dealId: string;
   googleEventId: string;
@@ -116,8 +121,10 @@ interface Props {
   ghlSync?: Record<string, GhlSyncEntry>;
   /** Setter-claim info per event ID (notes, flags, client info). */
   appointments?: Record<string, AppointmentIndexEntry>;
-  /** Create a deal from this event */
-  onLinkDeal?: (event: CalendarEvent) => void;
+  /** Create a deal from this event. `lead` = the name / email the card
+   *  already knows (setter's claim, else the matched GHL contact, else the
+   *  event's only attendee), so the closer doesn't retype them. */
+  onLinkDeal?: (event: CalendarEvent, lead: LinkDealLead) => void;
   /** Toggle showed/no-show for any event. Pass null to clear. */
   onAttendanceChange?: (eventId: string, status: "showed" | "no_show" | null) => void;
   /** Manual force-sync. "push" = dashboard → GHL, "pull" = GHL → dashboard. */
@@ -489,7 +496,16 @@ export function CalendarEventList({
                       <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => onLinkDeal(event)}
+                        onClick={() => {
+                          const ghl = ghlData?.byGoogleEventId[event.id] ?? null;
+                          onLinkDeal(event, {
+                            name: setterClaim?.clientName || ghl?.name || null,
+                            email:
+                              setterClaim?.clientEmail ||
+                              ghl?.email ||
+                              (event.attendees.length === 1 ? event.attendees[0].email : null),
+                          });
+                        }}
                         className="h-10 sm:h-8 w-full sm:w-auto sm:shrink-0"
                       >
                         Link as Deal

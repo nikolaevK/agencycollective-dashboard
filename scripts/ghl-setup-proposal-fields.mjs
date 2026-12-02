@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // One-time GHL setup for the deal → GHL proposal sync (lib/ghlDealSync.ts),
 // for EVERY configured sub-account: the contact custom fields the sync writes
-// (Proposal Link / Status / Value / Sent Date, plus "Proposal Link 2" … "N"
+// (Proposal Link / Status / Value / Sent Date, the optional Proposal Closer /
+// Invoice Number / Invoice Due Date, plus "Proposal Link 2" … "N"
 // for the 2nd…Nth open contract) and the proposal_* tags (created up front so they show in
 // the workflow "Contact Tag" trigger picker before the first proposal goes
 // out). Names come from lib/ghlDealRules.ts, the same source the sync uses.
@@ -22,7 +23,15 @@ import { dirname, join } from "node:path";
 import { PROPOSAL_FIELDS, PROPOSAL_TAGS, proposalLinkFieldName } from "../lib/ghlDealRules.ts";
 
 // GHL dataType per field (contact model).
-const FIELD_TYPES = { link: "TEXT", status: "TEXT", value: "MONETORY", sentDate: "DATE" };
+const FIELD_TYPES = {
+  link: "TEXT",
+  status: "TEXT",
+  value: "MONETORY",
+  sentDate: "DATE",
+  closer: "TEXT",
+  invoiceNumber: "TEXT",
+  invoiceDueDate: "DATE",
+};
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 for (const line of readFileSync(join(__dirname, "..", ".env.local"), "utf8").split("\n")) {

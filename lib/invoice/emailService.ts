@@ -118,6 +118,9 @@ export async function sendInvoiceEmail(
     /** Which configured SMTP account to send from. Defaults to "primary". */
     accountId?: EmailAccountId;
     includesContract?: boolean;
+    /** Onboarding variant: this invoice already went to the client once — the
+     *  email says it's an updated copy instead of the first-contact greeting. */
+    isResend?: boolean;
     cc?: string | string[];
     additionalPdfs?: Array<{ buffer: Buffer; invoiceNumber: string }>;
     /** "onboarding" (default) = new-client email with scope/contract/onboarding
@@ -167,6 +170,11 @@ export async function sendInvoiceEmail(
       user: account.user,
       pass: account.pass,
     },
+    // A stalled SMTP server must fail the send, not hang the request (and the
+    // deal's send lease) for nodemailer's multi-minute defaults.
+    connectionTimeout: 20_000,
+    greetingTimeout: 20_000,
+    socketTimeout: 60_000,
   });
 
   const filename = `invoice-${safeNumber}.pdf`;
@@ -199,16 +207,29 @@ export async function sendInvoiceEmail(
 
   const variant = options?.variant ?? "onboarding";
 
-  const onboardingBody = `
-          <p style="line-height: 1.7; margin: 0 0 16px;">Hello!</p>
-          <p style="line-height: 1.7; margin: 0 0 16px;">
-            Great chatting with you today, excited to get started.
-          </p>
-          <p style="line-height: 1.7; margin: 0 0 8px;">We've sent you 2 separate emails. In those you'll find:</p>
+  // The email describes what actually went out: the "2 separate emails /
+  // Project Scope" list only when a contract is sent alongside, and a resend
+  // is an updated copy, not a first hello.
+  const isResend = options?.isResend ?? false;
+  const onboardingGreeting = isResend
+    ? `Here ${hasMultiple ? "are your updated invoices" : "is your updated invoice"} &mdash; please use ${hasMultiple ? "these copies" : "this copy"} going forward.`
+    : "Great chatting with you today, excited to get started.";
+  const onboardingContents = includesContract
+    ? `<p style="line-height: 1.7; margin: 0 0 8px;">We've sent you 2 separate emails. In those you'll find:</p>
           <ul style="line-height: 1.7; margin: 0 0 16px; padding-left: 20px;">
             <li><strong>Project Scope</strong> &mdash; an overview of what we'll be tackling together</li>
             <li><strong>${invoiceLabel}</strong> &mdash; payment details for your month-to-month agreement</li>
-          </ul>
+          </ul>`
+    : `<p style="line-height: 1.7; margin: 0 0 16px;">
+            Your ${invoiceLabel.toLowerCase()} ${hasMultiple ? "are" : "is"} attached, with the payment details for your month-to-month agreement.
+          </p>`;
+
+  const onboardingBody = `
+          <p style="line-height: 1.7; margin: 0 0 16px;">Hello!</p>
+          <p style="line-height: 1.7; margin: 0 0 16px;">
+            ${onboardingGreeting}
+          </p>
+          ${onboardingContents}
           ${contractParagraph}
           <p style="line-height: 1.7; margin: 0 0 16px;">Looking forward to it!</p>
           <p style="line-height: 1.7; margin: 0 0 4px;">Best,<br><strong>Ava Morris</strong> | Onboarding Team</p>`;

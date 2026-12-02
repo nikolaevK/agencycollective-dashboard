@@ -4,15 +4,25 @@
 // appointmentStatus in step with the dashboard's show/no-show axis. THIS
 // module drives the agency's sales funnel in GHL based on dashboard events:
 //
-//   - Closer marks "showed" OR a deal is linked to the event
+//   - A closer marks "showed" on a calendar event (bestEffortSyncShowedDidntClose)
 //        → tag the contact `showed_didnt_close`, move their opportunity into
-//          the "Showed didn't close" stage and stamp the deal value on it.
-//          Never moves a Won / "Active Client" opportunity back down.
+//          the "Showed didn't close" stage. Never moves a Won / "Active
+//          Client" opportunity back down. Where the opportunity came from is
+//          remembered, so correcting a mistaken mark puts it back
+//          (bestEffortUndoShowed).
+//   - A deal closes (syncTargetShowedDidntClose, driven by lib/ghlDealSync.ts)
+//        → the same move, with the deal value stamped on the opportunity.
 //   - The deal's proposal is signed (lib/ghlDealSync.ts)
 //        → the opportunity is marked Won with the deal value (stage kept).
-//   - The linked deal is marked "paid" (admin dashboard)
+//   - The deal is marked "paid" (syncTargetPaid, driven by lib/ghlDealSync.ts)
 //        → swap the tag (`showed_didnt_close` → `active_client`), move the
 //          opportunity into "Active Client" and mark it Won with the value.
+//
+// The two DEAL moves (closed, paid) are one-time events that the deal sync
+// records as requested → delivered (lib/dealGhlSyncState.ts): a failed attempt
+// is retried by the deal's next sync instead of being lost, and a delivered
+// one is never repeated (it could drag a lead back from wherever a person
+// moved them since).
 //
 // Pipeline differs per sub-account (Agency Collective uses "MASTER PIPELINE",
 // Peptide Ads uses "Website Leads"); stage + tag names are shared.
@@ -27,13 +37,19 @@
 //      name (the contract email often isn't the one the lead booked with);
 //   3. GHL's exact duplicate-contact lookup by email across the configured
 //      sub-accounts — used only when exactly ONE sub-account has the contact.
-// Closer-portal call sites pass the event only, so a non-GHL event stays a
-// no-op exactly as before. Everything here is best-effort: it never throws
-// and never blocks (or rolls back) the dashboard write that triggered it.
+// Calendar attendance marks pass the event only, so a non-GHL event stays a
+// no-op; every DEAL (closer portal included) resolves with its id + client
+// email. Everything here is best-effort: it never throws and never blocks (or
+// rolls back) the dashboard write that triggered it.
 
 import { describeError, isGhlConfigured } from "./ghl/client";
 import { ensureLinkForEvent } from "./attendanceSync";
-import { listLinksByGoogleEventIds } from "./ghlAppointmentLinks";
+import {
+  listLinksByGoogleEventIds,
+  findLinkByGoogleEventId,
+  rememberFunnelMove,
+  clearFunnelMove,
+} from "./ghlAppointmentLinks";
 import { resolvePipelineStageByName } from "./ghl/pipelines";
 import {
   findOpportunityForContactInPipeline,
@@ -89,8 +105,13 @@ export interface GhlLeadTarget {
 }
 
 /** Resolve the GHL contact (and its sub-account) a deal belongs to, or null
- *  when the lead can't be found unambiguously. See the header for the order. */
-export async function resolveDealGhlContact(id: DealGhlIdentity): Promise<GhlLeadTarget | null> {
+ *  when the lead can't be found unambiguously. See the header for the order.
+ *  `diag.lookupFailed` is set when a GHL lookup errored, so a caller can tell
+ *  "couldn't look" from "no such contact". */
+export async function resolveDealGhlContact(
+  id: DealGhlIdentity,
+  diag?: { lookupFailed?: boolean }
+): Promise<GhlLeadTarget | null> {
   if (id.googleEventId) {
     const link = await ensureLinkForEvent({
       googleEventId: id.googleEventId,
@@ -117,11 +138,11 @@ export async function resolveDealGhlContact(id: DealGhlIdentity): Promise<GhlLea
   const email = (id.clientEmail ?? "").trim();
   if (!id.dealId || !email) return null;
 
-  const related = await relatedDealEventTarget(id.dealId, email, id.leadName);
+  const related = await relatedDealEventTarget(id.dealId, email, id.leadName, diag);
   if (related === "stop") return null;
   if (related) return related;
 
-  return emailTarget(email);
+  return emailTarget(email, diag);
 }
 
 function contactHasEmail(contact: { email?: string | null; additionalEmails?: string[] }, email: string): boolean {
@@ -153,7 +174,8 @@ function contactHasName(
 async function relatedDealEventTarget(
   dealId: string,
   email: string,
-  leadName: string | null | undefined
+  leadName: string | null | undefined,
+  diag?: { lookupFailed?: boolean }
 ): Promise<GhlLeadTarget | "stop" | null> {
   await ensureMigrated();
   const rows = await getDb().execute({
@@ -174,6 +196,7 @@ async function relatedDealEventTarget(
       contact = await getContactById(link.ghlContactId, link.subAccountId);
     } catch (err) {
       console.error(`[ghl-crm] related-deal contact lookup failed (sub=${link.subAccountId}):`, describeError(err));
+      if (diag) diag.lookupFailed = true;
       return "stop";
     }
     if (contact && (contactHasEmail(contact, email) || contactHasName(contact, leadName))) {
@@ -186,7 +209,7 @@ async function relatedDealEventTarget(
 /** Exact email match in exactly one sub-account. Only when EVERY registered
  *  sub-account is configured — with one missing, "exactly one match" proves
  *  nothing. Fails closed for the same reason if any lookup errors. */
-async function emailTarget(email: string): Promise<GhlLeadTarget | null> {
+async function emailTarget(email: string, diag?: { lookupFailed?: boolean }): Promise<GhlLeadTarget | null> {
   const subs = getConfiguredSubAccountIds();
   if (subs.length !== SUB_ACCOUNTS.length) return null;
   const hits = await Promise.all(
@@ -200,7 +223,10 @@ async function emailTarget(email: string): Promise<GhlLeadTarget | null> {
       }
     })
   );
-  if (hits.includes("error")) return null;
+  if (hits.includes("error")) {
+    if (diag) diag.lookupFailed = true;
+    return null;
+  }
   const found = hits.filter((h): h is { contactId: string; subAccountId: GhlSubAccountId } => !!h && h !== "error");
   if (found.length === 1) return { ...found[0], via: "email" };
   if (found.length > 1) {
@@ -235,19 +261,29 @@ function isOpenOpp(opp: { status: string | null | undefined }): boolean {
   return !opp.status || opp.status === "open";
 }
 
+interface StageSyncResult {
+  /** False when a GHL write failed, or the pipeline / stage couldn't be found
+   *  by name — the caller records it (and may retry) instead of losing it. */
+  ok: boolean;
+  /** An existing opportunity was moved here from another stage. */
+  moved?: { opportunityId: string; fromStageId: string };
+}
+
 /**
  * Core: move the target contact's opportunity into `stageName` (updating an
  * existing opportunity in the funnel pipeline, else creating one), stamp the
- * deal value, and apply the tag changes. Throws on hard failures — the
- * exported wrappers catch and log.
+ * deal value, and apply the tag changes. GHL failures are logged per step and
+ * reported through `ok`; only unexpected errors throw.
  */
-async function syncTargetToStage(target: GhlLeadTarget, input: StageSync): Promise<void> {
+async function syncTargetToStage(target: GhlLeadTarget, input: StageSync): Promise<StageSyncResult> {
   const sub = target.subAccountId;
   const contactId = target.contactId;
   const pipelineName = PIPELINE_NAME_BY_SUB[sub];
   const resolved = await resolvePipelineStageByName(pipelineName, input.stageName, sub);
-  if (!resolved) return; // resolvePipelineStageByName already logged what was missing
+  if (!resolved) return { ok: false }; // resolvePipelineStageByName already logged what was missing
   const monetaryValue = ghlMonetaryValue(input.dealValueCents) ?? undefined;
+  let ok = true;
+  let moved: StageSyncResult["moved"];
 
   // Move-or-create the opportunity inside the target pipeline. Caught on its
   // own so a stage-move failure (GHL hiccup, validation) doesn't suppress the
@@ -255,8 +291,8 @@ async function syncTargetToStage(target: GhlLeadTarget, input: StageSync): Promi
   try {
     const existing = await findOpportunityForContactInPipeline(contactId, resolved.pipelineId, sub);
     if (existing) {
-      if (input.neverRegress && (await isAdvanced(existing, sub))) return;
-      if (input.onlyIfOpen && !isOpenOpp(existing)) return;
+      if (input.neverRegress && (await isAdvanced(existing, sub))) return { ok: true };
+      if (input.onlyIfOpen && !isOpenOpp(existing)) return { ok: true };
       await updateOpportunity(
         existing.id,
         {
@@ -274,6 +310,9 @@ async function syncTargetToStage(target: GhlLeadTarget, input: StageSync): Promi
         },
         sub
       );
+      if (existing.pipelineStageId && existing.pipelineStageId !== resolved.pipelineStageId) {
+        moved = { opportunityId: existing.id, fromStageId: existing.pipelineStageId };
+      }
     } else {
       await createOpportunity(
         {
@@ -289,9 +328,11 @@ async function syncTargetToStage(target: GhlLeadTarget, input: StageSync): Promi
     }
   } catch (err) {
     console.error(`[ghl-crm] opportunity stage move failed (sub=${sub}):`, describeError(err));
+    ok = false;
   }
 
-  await applyTags(target, input.addTags, input.removeTags);
+  const tagsOk = await applyTags(target, input.addTags, input.removeTags);
+  return { ok: ok && tagsOk, moved };
 }
 
 /** Won, or already in "Active Client". */
@@ -305,19 +346,24 @@ async function isAdvanced(
 }
 
 /** Tags are applied independently of the opportunity write (and each other)
- *  so one failure can't undo the others. Each is caught individually. */
-export async function applyTags(target: GhlLeadTarget, add: string[], remove: string[]): Promise<void> {
+ *  so one failure can't undo the others. Each is caught individually; the
+ *  result says whether every tag write landed. */
+export async function applyTags(target: GhlLeadTarget, add: string[], remove: string[]): Promise<boolean> {
   const sub = target.subAccountId;
+  let ok = true;
   if (add.length) {
-    await addContactTags(target.contactId, add, sub).catch((err) =>
-      console.error(`[ghl-crm] addContactTags failed (sub=${sub}):`, describeError(err))
-    );
+    await addContactTags(target.contactId, add, sub).catch((err) => {
+      ok = false;
+      console.error(`[ghl-crm] addContactTags failed (sub=${sub}):`, describeError(err));
+    });
   }
   if (remove.length) {
-    await removeContactTags(target.contactId, remove, sub).catch((err) =>
-      console.error(`[ghl-crm] removeContactTags failed (sub=${sub}):`, describeError(err))
-    );
+    await removeContactTags(target.contactId, remove, sub).catch((err) => {
+      ok = false;
+      console.error(`[ghl-crm] removeContactTags failed (sub=${sub}):`, describeError(err));
+    });
   }
+  return ok;
 }
 
 /** GHL requires a `name` on opportunity creation. Prefer the caller-supplied
@@ -341,70 +387,146 @@ async function resolveOpportunityName(
 
 type LeadSyncInput = DealGhlIdentity & { dealValueCents?: number | null };
 
-async function syncIdentityToStage(input: LeadSyncInput, stage: Omit<StageSync, "leadName" | "dealValueCents">) {
-  if (!isGhlConfigured()) return;
-  const target = await resolveDealGhlContact(input);
-  if (!target) return; // non-GHL lead — nothing to sync
-  await syncTargetToStage(target, {
-    ...stage,
-    leadName: input.leadName ?? null,
-    dealValueCents: input.dealValueCents ?? null,
-  });
-}
+const SHOWED_DIDNT_CLOSE: Omit<StageSync, "leadName" | "dealValueCents"> = {
+  stageName: STAGE_SHOWED_DIDNT_CLOSE,
+  addTags: [TAG_SHOWED_DIDNT_CLOSE],
+  removeTags: [],
+  neverRegress: true,
+};
+
+const ACTIVE_CLIENT: Omit<StageSync, "leadName" | "dealValueCents"> = {
+  stageName: STAGE_ACTIVE_CLIENT,
+  addTags: [TAG_ACTIVE_CLIENT],
+  removeTags: [TAG_SHOWED_DIDNT_CLOSE],
+  status: "won",
+};
+
+/** What a calendar-side funnel sync did — the attendance route passes it on
+ *  so the closer sees a failure instead of nothing. */
+export type FunnelSyncOutcome = "synced" | "non_ghl" | "failed";
 
 /**
- * Closer marked "showed" / a deal was linked to this event. Tag the contact
- * `showed_didnt_close` and move their opportunity into the matching stage with
- * the deal value — unless it's already Won / an Active Client. Best-effort:
- * never throws, never blocks the dashboard write.
+ * A closer marked "showed" on a calendar event (no deal yet). Tag the contact
+ * `showed_didnt_close` and move their opportunity into the matching stage —
+ * unless it's already Won / an Active Client. Where the opportunity came from
+ * is remembered on the event's link row, so correcting a mistaken mark can put
+ * it back (bestEffortUndoShowed). Best-effort: never throws, never blocks the
+ * dashboard write. Deals don't come through here: their funnel moves are
+ * requested + retried by the deal sync (lib/ghlDealSync.ts).
  */
-export async function bestEffortSyncShowedDidntClose(input: LeadSyncInput): Promise<void> {
+export async function bestEffortSyncShowedDidntClose(input: LeadSyncInput): Promise<FunnelSyncOutcome> {
   try {
-    await syncIdentityToStage(input, {
-      stageName: STAGE_SHOWED_DIDNT_CLOSE,
-      addTags: [TAG_SHOWED_DIDNT_CLOSE],
-      removeTags: [],
-      neverRegress: true,
+    if (!isGhlConfigured()) return "non_ghl";
+    const target = await resolveDealGhlContact(input);
+    if (!target) return "non_ghl"; // non-GHL lead — nothing to sync
+    const result = await syncTargetToStage(target, {
+      ...SHOWED_DIDNT_CLOSE,
+      leadName: input.leadName ?? null,
+      dealValueCents: input.dealValueCents ?? null,
     });
+    if (result.moved && input.googleEventId && target.via === "event") {
+      await rememberFunnelMove(input.googleEventId, result.moved.opportunityId, result.moved.fromStageId).catch((err) =>
+        console.error("[ghl-crm] could not remember the previous stage:", describeError(err))
+      );
+    }
+    return result.ok ? "synced" : "failed";
   } catch (err) {
     console.error("[ghl-crm] showed_didnt_close sync failed:", describeError(err));
+    return "failed";
   }
 }
 
 /**
- * Deal was marked "paid". Swap the contact's tag (`showed_didnt_close` →
- * `active_client`), move their opportunity into "Active Client" and mark it
- * Won with the deal value. Best-effort: never throws, never blocks the write.
+ * The "showed" mark on an event was a mistake (changed to no-show, or
+ * cleared): drop the `showed_didnt_close` tag and, when the showed sync had
+ * moved an opportunity that is still open and still sitting in "Showed didn't
+ * close", put it back in the stage it came from. Nothing happens when a deal
+ * on this event reached the Deal queue — that lead did show. Best-effort.
  */
-export async function bestEffortSyncActiveClient(input: LeadSyncInput): Promise<void> {
+export async function bestEffortUndoShowed(input: { googleEventId: string }): Promise<void> {
   try {
-    await syncIdentityToStage(input, {
-      stageName: STAGE_ACTIVE_CLIENT,
-      addTags: [TAG_ACTIVE_CLIENT],
-      removeTags: [TAG_SHOWED_DIDNT_CLOSE],
-      status: "won",
+    if (!isGhlConfigured()) return;
+    const link = await findLinkByGoogleEventId(input.googleEventId);
+    if (!link?.ghlContactId || !isGhlConfigured(link.subAccountId)) return;
+    await ensureMigrated();
+    const queued = await getDb().execute({
+      sql: `SELECT 1 FROM deals
+             WHERE google_event_id = ? AND status IN ('closed', 'pending_signature') LIMIT 1`,
+      args: [input.googleEventId],
     });
+    if (queued.rows.length > 0) return;
+
+    const sub = link.subAccountId;
+    const target: GhlLeadTarget = { contactId: link.ghlContactId, subAccountId: sub, via: "event" };
+    // The tag stays when the lead earned it on ANOTHER call: a different event
+    // of this contact that is still marked showed, or carries a queued deal.
+    const elsewhere = await getDb().execute({
+      sql: `SELECT 1 FROM ghl_appointment_links l
+             WHERE l.ghl_contact_id = ? AND l.google_event_id != ?
+               AND (
+                 EXISTS (SELECT 1 FROM deals d
+                          WHERE d.google_event_id = l.google_event_id
+                            AND d.status IN ('closed', 'pending_signature'))
+                 OR (SELECT ea.show_status FROM event_attendance ea
+                      WHERE ea.google_event_id = l.google_event_id
+                      ORDER BY ea.updated_at DESC LIMIT 1) = 'showed'
+               )
+             LIMIT 1`,
+      args: [link.ghlContactId, input.googleEventId],
+    });
+    if (elsewhere.rows.length === 0) await applyTags(target, [], [TAG_SHOWED_DIDNT_CLOSE]);
+
+    if (!link.funnelOppId || !link.funnelPrevStageId) return;
+    const showed = await resolvePipelineStageByName(PIPELINE_NAME_BY_SUB[sub], STAGE_SHOWED_DIDNT_CLOSE, sub);
+    if (showed) {
+      const opp = await findOpportunityForContactInPipeline(target.contactId, showed.pipelineId, sub);
+      // Only an opportunity nobody touched since: same one, still open, still
+      // in the stage the showed sync put it in.
+      if (opp && opp.id === link.funnelOppId && isOpenOpp(opp) && opp.pipelineStageId === showed.pipelineStageId) {
+        await updateOpportunity(
+          opp.id,
+          {
+            pipelineId: showed.pipelineId,
+            pipelineStageId: link.funnelPrevStageId,
+            status: opp.status || "open",
+            name: opp.name ?? undefined,
+          },
+          sub
+        );
+      }
+    }
+    await clearFunnelMove(input.googleEventId);
   } catch (err) {
-    console.error("[ghl-crm] active_client sync failed:", describeError(err));
+    console.error("[ghl-crm] undoing showed_didnt_close failed:", describeError(err));
   }
 }
 
-/** bestEffortSyncActiveClient for an already-resolved contact, but only while
- *  its opportunity is still OPEN (or missing) — the proposal sync's heal for a
- *  paid deal whose paid edge never reached GHL. Throws — the caller
- *  (lib/ghlDealSync.ts) owns error handling. */
-export function syncTargetActiveClient(
+/** The deal sync's "Showed didn't close" move for an already-resolved
+ *  contact. True when it landed (or the lead is already further along). */
+export async function syncTargetShowedDidntClose(
   target: GhlLeadTarget,
   lead: { leadName?: string | null; dealValueCents?: number | null }
-): Promise<void> {
-  return syncTargetToStage(target, {
-    stageName: STAGE_ACTIVE_CLIENT,
-    addTags: [TAG_ACTIVE_CLIENT],
-    removeTags: [TAG_SHOWED_DIDNT_CLOSE],
-    status: "won",
-    onlyIfOpen: true,
-    ...lead,
-  });
+): Promise<boolean> {
+  return (await syncTargetToStage(target, { ...SHOWED_DIDNT_CLOSE, ...lead })).ok;
+}
+
+/** The deal sync's paid move: tag swap, "Active Client", Won with the value —
+ *  whatever the opportunity's status (a signed deal's is already Won). */
+export async function syncTargetPaid(
+  target: GhlLeadTarget,
+  lead: { leadName?: string | null; dealValueCents?: number | null }
+): Promise<boolean> {
+  return (await syncTargetToStage(target, { ...ACTIVE_CLIENT, ...lead })).ok;
+}
+
+/** syncTargetPaid, but only while the opportunity is still OPEN (or missing)
+ *  — the proposal sync's level-based heal for a paid deal, safe to repeat on
+ *  every run. False when a GHL write failed. */
+export async function syncTargetActiveClient(
+  target: GhlLeadTarget,
+  lead: { leadName?: string | null; dealValueCents?: number | null }
+): Promise<boolean> {
+  return (await syncTargetToStage(target, { ...ACTIVE_CLIENT, onlyIfOpen: true, ...lead })).ok;
 }
 
 /**

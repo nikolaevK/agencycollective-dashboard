@@ -1,23 +1,32 @@
 "use client";
 
+import { useState } from "react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { UnifiedDealForm } from "@/components/shared/UnifiedDealForm";
 import { Button } from "@/components/ui/button";
 import { dialogOverlayClass, dialogPanelClass } from "@/components/ui/dialog";
-import type { CalendarEvent } from "./CalendarEventList";
+import type { CalendarEvent, LinkDealLead } from "./CalendarEventList";
 
 interface Props {
   event: CalendarEvent;
+  /** Name / email the event card already knows about the lead. */
+  lead?: LinkDealLead;
   onClose: () => void;
 }
 
-export function LinkEventDealModal({ event, onClose }: Props) {
+export function LinkEventDealModal({ event, lead, onClose }: Props) {
   const eventDate = event.start.slice(0, 10); // YYYY-MM-DD
+  // A submit in flight must finish in view: closing mid-request used to hide
+  // its error (the deal might not exist) behind a dismissed modal.
+  const [saving, setSaving] = useState(false);
+  const close = () => {
+    if (!saving) onClose();
+  };
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center">
-      <div className={dialogOverlayClass} onClick={onClose} />
+      <div className={dialogOverlayClass} onClick={close} />
       <div className={cn(dialogPanelClass, "relative z-50 w-full max-w-lg mx-4 max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain")}>
         {/* Header — sticky like the Edit Deal modal, so close stays in reach
             while scrolling the long form on a phone. */}
@@ -28,7 +37,7 @@ export function LinkEventDealModal({ event, onClose }: Props) {
               Create a deal from &ldquo;{event.title}&rdquo;
             </p>
           </div>
-          <Button variant="ghost" size="icon-sm" onClick={onClose} className="-mr-2 shrink-0">
+          <Button variant="ghost" size="icon-sm" onClick={close} disabled={saving} className="-mr-2 shrink-0">
             <span className="sr-only">Close</span>
             <X />
           </Button>
@@ -40,11 +49,12 @@ export function LinkEventDealModal({ event, onClose }: Props) {
             key={event.id}
             mode="create"
             context="calendar-link"
-            calendarEvent={{ id: event.id, title: event.title, date: eventDate }}
-            initialData={{ clientName: event.title }}
+            calendarEvent={{ id: event.id, title: event.title, date: eventDate, start: event.start, end: event.end }}
+            initialData={{ clientName: lead?.name || event.title, clientEmail: lead?.email ?? null }}
             readOnlyDate
             onSuccess={onClose}
-            onCancel={onClose}
+            onCancel={close}
+            onPendingChange={setSaving}
           />
         </div>
       </div>

@@ -18,6 +18,7 @@ import { logAuditEvent } from "@/lib/auditLog";
 import { ensureDealPaperwork } from "@/lib/dealPaperwork";
 import { scheduleDealPrepSync } from "@/lib/dealPrep";
 import { HOUSE_CLOSER_ID } from "@/lib/closers";
+import { openSubmissionIdsForDeal, scheduleArchiveSubmissions } from "@/lib/dealContractLifecycle";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const VALID_STATUSES: DealStatus[] = [
@@ -203,7 +204,12 @@ export async function DELETE(
       return fail("resource_forbidden", "This token is not allowed to access this closer", 403);
     }
 
+    // Read before the delete (the contract rows go with the deal): a signing
+    // link still out must stop working — a signature on it would arrive for a
+    // contract that no longer exists and be dropped.
+    const openSubmissions = await openSubmissionIdsForDeal(params.id);
     await deleteDeal(params.id);
+    scheduleArchiveSubmissions(openSubmissions);
 
     logAuditEvent({
       ...tokenAuditActor(auth.token),

@@ -4,8 +4,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAdminSession } from "@/lib/adminSession";
 import { findDealContractByDealId, updateDealContract, type DealContractStatus } from "@/lib/dealContracts";
 import { findAdditionalContract, updateAdditionalContract } from "@/lib/dealAdditionalContracts";
-import { scheduleDealGhlSync } from "@/lib/ghlDealSync";
-import { updateDeal, findDeal } from "@/lib/deals";
+import { runDealGhlSync } from "@/lib/ghlDealSync";
+import { syncDealStatusWithContracts } from "@/lib/dealContractLifecycle";
 import { docusealFetch } from "@/lib/docuseal/client";
 import { DocuSealSubmissionSchema } from "@/lib/docuseal/schemas";
 
@@ -19,15 +19,21 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * scope (by `additionalContractId`). Needed because webhook events are one-time
  * pushes: a contract signed while its events were being dropped (e.g. additional
  * contracts before the two-table webhook fix) stays stale until actively re-pulled.
+ *
+ * `auto: true` is the invoice drawer's quiet check when it opens on a deal with
+ * a contract out: it only touches GHL when the status actually changed. A
+ * manual Sync always re-mirrors the lead's GHL contact and reports what
+ * happened (`ghl`), so the button doubles as the heal for a missed GHL write.
  */
 export async function POST(req: NextRequest) {
   const session = getAdminSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   try {
-    const { dealId, additionalContractId } = (await req.json()) as {
+    const { dealId, additionalContractId, auto } = (await req.json()) as {
       dealId?: string;
       additionalContractId?: string;
+      auto?: boolean;
     };
 
     // Resolve the target row: an additional contract (by id) takes precedence,
@@ -123,24 +129,28 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Deal-lifecycle transition stays tied to the PRIMARY contract only — an
-    // additional/scope outcome must not move the deal's status (mirrors the webhook).
-    if (isPrimary && newStatus !== contract.status && (newStatus === "signed" || newStatus === "declined" || newStatus === "expired")) {
-      const deal = await findDeal(contract.dealId);
-      if (deal?.status === "pending_signature") {
-        await updateDeal(contract.dealId, { status: "closed" });
-      }
-    }
+    // The deal's own status follows ALL its contracts together.
+    const changed = newStatus !== contract.status;
+    if (changed) await syncDealStatusWithContracts(contract.dealId);
 
-    // Always re-mirror onto the lead's GHL contact — the drawer's Sync button
-    // doubles as the manual heal for a missed / failed GHL write.
-    scheduleDealGhlSync(contract.dealId, "contract synced");
+    // Re-mirror onto the lead's GHL contact and report the outcome — capped,
+    // so a slow GHL can't hold the button (the sync keeps running in the
+    // background and the queue's chip shows how it ended).
+    let ghl: { state: string; detail?: string } | null = null;
+    if (!auto || changed) {
+      const run = runDealGhlSync(contract.dealId, "contract synced");
+      ghl = await Promise.race([
+        run,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 12_000)),
+      ]);
+    }
 
     return NextResponse.json({
       data: {
         previousStatus: contract.status,
         currentStatus: newStatus,
-        changed: newStatus !== contract.status,
+        changed,
+        ghl,
       },
     });
   } catch (err) {

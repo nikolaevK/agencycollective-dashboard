@@ -568,6 +568,25 @@ async function ensureCriticalColumns(db: Client): Promise<void> {
     )`,
     `CREATE INDEX IF NOT EXISTS idx_deal_prep_exemplars_captured
      ON deal_prep_exemplars (captured_at DESC)`,
+    // What the last GHL sync of a deal did (lib/dealGhlSyncState.ts): whether
+    // the lead was found + updated — the Deal queue's GHL chip — and the
+    // one-time funnel moves ("Showed didn't close" on close, "Active Client"
+    // on paid) as requested → delivered, so a failed move is retried by the
+    // deal's next sync instead of being lost. One row per deal, read by PK.
+    `CREATE TABLE IF NOT EXISTS deal_ghl_sync (
+      deal_id             TEXT PRIMARY KEY,
+      state               TEXT,
+      detail              TEXT,
+      sub_account         TEXT,
+      via                 TEXT,
+      proposal_state      TEXT,
+      showed_requested_at TEXT,
+      showed_at           TEXT,
+      paid_requested_at   TEXT,
+      paid_at             TEXT,
+      synced_at           TEXT,
+      updated_at          TEXT NOT NULL DEFAULT (datetime('now'))
+    )`,
     // Client onboarding questionnaire (portal → Onboarding → Questionnaire;
     // lib/clientOnboarding.ts, vocab in lib/onboardingForm.ts). Normalized:
     // one row of scalar answers per client (money in CENTS, percentages in
@@ -805,6 +824,16 @@ async function ensureCriticalColumns(db: Client): Promise<void> {
     { table: "deals",                  column: "original_closer_id",       defn: "TEXT" },
     { table: "deals",                  column: "closer_reassigned_at",     defn: "TEXT" },
     { table: "deals",                  column: "closer_reassigned_source", defn: "TEXT" },
+    // Proposal send lease (lib/dealSendClaim.ts): a send in progress for this
+    // deal — a second send (double click, another admin, a retry while the
+    // first is still running) gets 409 instead of emailing the client twice.
+    // Inline in the gated CREATE for a fresh DB.
+    { table: "deals",                  column: "send_claimed_at",          defn: "TEXT" },
+    // Where a calendar "showed" mark moved the lead's GHL opportunity from —
+    // lets a corrected mark put it back (lib/ghlCrmSync.ts). Inline in the
+    // gated CREATE for a fresh DB.
+    { table: "ghl_appointment_links",  column: "funnel_opp_id",            defn: "TEXT" },
+    { table: "ghl_appointment_links",  column: "funnel_prev_stage_id",     defn: "TEXT" },
     // Multi-sub-account GHL — runtime push/pull breaks without this.
     // Must self-heal because the SCHEMA_VERSION probe below was already
     // stamped on existing deploys when this column didn't exist yet.
@@ -1441,7 +1470,8 @@ export async function migrate(): Promise<void> {
       created_by_admin_id TEXT,
       original_closer_id  TEXT,
       closer_reassigned_at TEXT,
-      closer_reassigned_source TEXT
+      closer_reassigned_source TEXT,
+      send_claimed_at TEXT
     )
   `);
 
@@ -2378,6 +2408,8 @@ export async function migrate(): Promise<void> {
       last_push_at        TEXT,
       last_pull_at        TEXT,
       last_error          TEXT,
+      funnel_opp_id       TEXT,
+      funnel_prev_stage_id TEXT,
       created_at          TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at          TEXT NOT NULL DEFAULT (datetime('now'))
     )

@@ -158,6 +158,18 @@ export async function readDeals(
   return result.rows.map(rowToDeal);
 }
 
+/** The given deals, newest first (at most 500 — the status lookups' cap). */
+export async function readDealsByIds(ids: string[]): Promise<DealRecord[]> {
+  if (ids.length === 0) return [];
+  const capped = ids.slice(0, 500);
+  await ensureMigrated();
+  const result = await getDb().execute({
+    sql: `SELECT * FROM deals WHERE id IN (${capped.map(() => "?").join(",")}) ORDER BY created_at DESC`,
+    args: capped,
+  });
+  return result.rows.map(rowToDeal);
+}
+
 /**
  * Bounded so the polled closer dashboard/deals list doesn't re-download an
  * ever-growing full history every refetch. 500 covers the visible tables;
@@ -288,18 +300,21 @@ export async function updateDeal(
     fields.push("show_status = ?");
     args.push(changes.showStatus);
   }
-  if (changes.closingDate !== undefined) {
+  // A deal saved as closed must end up WITH a closing date: without one it
+  // buckets by its created_at day (possibly a prior month), so month-scoped
+  // revenue and the quota bar would miss it. The edit forms re-send every
+  // field, so an empty date arrives as an explicit null — treated like "not
+  // provided": keep the stored date, else backfill the business-timezone
+  // today. A real date always wins.
+  const closingWithoutDate = changes.status === "closed" && !changes.closingDate;
+  if (changes.closingDate !== undefined && !closingWithoutDate) {
     fields.push("closing_date = ?");
     args.push(changes.closingDate);
   }
   if (changes.status !== undefined) {
     fields.push("status = ?");
     args.push(changes.status);
-    // A deal flipped to closed without an explicit closing date would bucket
-    // by its created_at day (possibly a prior month), so month-scoped revenue
-    // and the quota bar would miss it. Backfill the business-timezone today;
-    // an explicitly provided closingDate (handled above) always wins.
-    if (changes.status === "closed" && changes.closingDate === undefined) {
+    if (closingWithoutDate) {
       fields.push("closing_date = COALESCE(closing_date, ?)");
       args.push(businessTodayYmd());
     }
@@ -377,6 +392,10 @@ export async function deleteDeal(id: string): Promise<boolean> {
   await db.execute({ sql: "DELETE FROM deal_additional_contracts WHERE deal_id = ?", args: [id] });
   await db.execute({ sql: "DELETE FROM deal_agent_preps WHERE deal_id = ?", args: [id] });
   await db.execute({ sql: "DELETE FROM deal_prep_exemplars WHERE deal_id = ?", args: [id] });
+  // Best-effort: these deletes are not one transaction, so a failure here
+  // (e.g. the table not created yet on a long-running dev server) must not
+  // stop before the deal row itself goes.
+  await db.execute({ sql: "DELETE FROM deal_ghl_sync WHERE deal_id = ?", args: [id] }).catch(() => {});
   const result = await db.execute({
     sql: "DELETE FROM deals WHERE id = ?",
     args: [id],

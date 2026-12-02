@@ -2,154 +2,20 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { getAdminSession } from "@/lib/adminSession";
-import { findDealInvoiceMeta, updateDealInvoice } from "@/lib/dealInvoices";
+import { findDealInvoiceMeta, updateDealInvoice, getDealInvoiceStatuses } from "@/lib/dealInvoices";
 import { updateAdditionalInvoice } from "@/lib/dealAdditionalInvoices";
 import { sendInvoiceEmail, isEmailConfigured } from "@/lib/invoice/emailService";
 import { EMAIL_RE } from "@/lib/invoice/email";
-import { findDealContractByDealId, updateDealContract } from "@/lib/dealContracts";
-import { findAdditionalContractsByDealId, updateAdditionalContract } from "@/lib/dealAdditionalContracts";
-import { findContractTemplate, type ContractTemplateRecord } from "@/lib/contractTemplates";
-import { generateContractFromDeal, fetchDocusealTemplate } from "@/lib/dealContractGenerator";
-import { archiveSupersededSubmission } from "@/lib/docuseal/client";
-import { findDeal, updateDeal, type DealRecord } from "@/lib/deals";
-import type { DocuSealTemplate } from "@/lib/docuseal/schemas";
+import { findDeal, updateDeal } from "@/lib/deals";
 import { scheduleRecordDealSent } from "@/lib/dealPrep";
 import { scheduleDealGhlSync } from "@/lib/ghlDealSync";
-
-// One entry per contract to send: primary (deal_contracts row) or an
-// additional contract (deal_additional_contracts row). `id` is the row id in
-// the respective table.
-type SendTarget = {
-  kind: "primary" | "additional";
-  id: string;
-  templateId: string;
-  overrideId: number | null;
-  /** The submission a resend replaces — archived once the new one is saved. */
-  previousSubmissionId: number | null;
-};
-
-interface ContractContext {
-  deal: DealRecord | null;
-  templateById: Map<string, ContractTemplateRecord | null>;
-  docusealTemplateByEffectiveId: Map<number, DocuSealTemplate>;
-  error?: string;
-}
-
-/**
- * Everything the DocuSeal sends need — deal row, local template rows, and
- * each unique DocuSeal template — fetched up front so the caller can overlap
- * it with the SMTP send. Never rejects: a total failure comes back as
- * `{ deal: null, error }`, and individual DocuSeal template misses just fall
- * back to a per-contract fetch inside generateContractFromDeal.
- */
-async function prefetchContractContext(dealId: string, targets: SendTarget[]): Promise<ContractContext> {
-  try {
-    const uniqueTemplateIds = Array.from(new Set(targets.map((t) => t.templateId)));
-    const [deal, templates] = await Promise.all([
-      findDeal(dealId),
-      Promise.all(uniqueTemplateIds.map((tid) => findContractTemplate(tid))),
-    ]);
-    const templateById = new Map(uniqueTemplateIds.map((tid, i) => [tid, templates[i]]));
-
-    // One GET per unique effective DocuSeal template — contracts often share
-    // a template, and generateContractFromDeal would otherwise re-fetch it
-    // once per contract.
-    const effectiveIds = new Set<number>();
-    for (const t of targets) {
-      const local = templateById.get(t.templateId);
-      if (local) effectiveIds.add(t.overrideId ?? local.docusealTemplateId);
-    }
-    const docusealTemplateByEffectiveId = new Map<number, DocuSealTemplate>();
-    const fetched = await Promise.allSettled(
-      Array.from(effectiveIds).map(async (id) => [id, await fetchDocusealTemplate(id)] as const)
-    );
-    for (const r of fetched) {
-      if (r.status === "fulfilled") docusealTemplateByEffectiveId.set(r.value[0], r.value[1]);
-    }
-    return { deal, templateById, docusealTemplateByEffectiveId };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { deal: null, templateById: new Map(), docusealTemplateByEffectiveId: new Map(), error: msg };
-  }
-}
-
-/** Send every target contract in parallel; returns per-contract tallies. */
-async function sendContracts(
-  targets: SendTarget[],
-  contextPromise: Promise<ContractContext> | null,
-  email: string,
-  dealId: string
-): Promise<{ sent: number; failed: number; errors: string[] }> {
-  if (targets.length === 0 || !contextPromise) return { sent: 0, failed: 0, errors: [] };
-
-  const ctx = await contextPromise;
-  if (!ctx.deal) {
-    return { sent: 0, failed: targets.length, errors: [ctx.error ?? "Deal not found"] };
-  }
-  const deal = ctx.deal;
-
-  // Send all contracts in parallel — each gets its own Docuseal submission /
-  // signing email.
-  const sendResults = await Promise.allSettled(
-    targets.map(async (t) => {
-      const template = ctx.templateById.get(t.templateId);
-      if (!template) throw new Error("Contract template not found");
-      const effectiveId = t.overrideId ?? template.docusealTemplateId;
-      const result = await generateContractFromDeal(
-        deal,
-        email,
-        template,
-        t.overrideId,
-        ctx.docusealTemplateByEffectiveId.get(effectiveId)
-      );
-      const now = new Date().toISOString();
-      const changes = {
-        docusealSubmissionId: result.submissionId,
-        docusealSubmitterId: result.submitterId,
-        signingUrl: result.signingUrl,
-        status: "sent" as const,
-        clientEmail: email,
-        sentAt: now,
-      };
-      if (t.kind === "primary") {
-        await updateDealContract(t.id, changes);
-      } else {
-        await updateAdditionalContract(t.id, changes);
-      }
-      await archiveSupersededSubmission(t.previousSubmissionId, result.submissionId);
-      return result;
-    })
-  );
-
-  let sent = 0;
-  let failed = 0;
-  const errors: string[] = [];
-  for (let i = 0; i < sendResults.length; i++) {
-    const r = sendResults[i];
-    if (r.status === "fulfilled") {
-      sent += 1;
-      continue;
-    }
-    failed += 1;
-    const msg = r.reason instanceof Error ? r.reason.message : String(r.reason);
-    const target = targets[i];
-    const label = target.kind === "primary" ? "primary contract" : `additional contract ${target.id}`;
-    console.error(`[deal-invoices/send] Contract send failed for ${label}:`, msg);
-    errors.push(msg);
-  }
-
-  if (sent > 0) {
-    try {
-      await updateDeal(dealId, { status: "pending_signature" });
-    } catch (err) {
-      console.error("[deal-invoices/send] Deal status update failed:", err instanceof Error ? err.message : err);
-    }
-    // Proposal links + proposal_sent tag onto the lead's GHL contact.
-    scheduleDealGhlSync(dealId, "proposal sent");
-  }
-
-  return { sent, failed, errors };
-}
+import { claimDealSend, releaseDealSend } from "@/lib/dealSendClaim";
+import {
+  buildSendTargets,
+  prefetchContractContext,
+  sendDealContracts,
+  type ContractSendMode,
+} from "@/lib/dealContractSend";
 
 export async function POST(req: NextRequest) {
   const session = getAdminSession();
@@ -160,12 +26,16 @@ export async function POST(req: NextRequest) {
   }
 
   const t0 = Date.now();
+  let claimedDealId: string | null = null;
   try {
     const formData = await req.formData();
     const invoiceId = formData.get("invoiceId") as string;
     const email = formData.get("email") as string;
     const pdfFile = formData.get("pdf") as File;
     const sendContract = formData.get("sendContract") === "true";
+    // "pending" (default): only contracts not out yet. "all": also re-issue the
+    // ones already sent — the admin ticked "resend" in the drawer.
+    const contractMode: ContractSendMode = formData.get("contractMode") === "all" ? "all" : "pending";
     const ccRaw = formData.getAll("cc").filter((v): v is string => typeof v === "string");
 
     // Invoice JSON piggybacked on the send — persisted alongside the sent
@@ -227,38 +97,21 @@ export async function POST(req: NextRequest) {
     if (!invoice) return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
     const tInvoice = Date.now();
 
-    // Check if there are contracts to send/resend alongside (both lookups in
-    // parallel)
-    const [contract, additionalContracts] = sendContract
-      ? await Promise.all([
-          findDealContractByDealId(invoice.dealId),
-          findAdditionalContractsByDealId(invoice.dealId),
-        ])
-      : [null, []];
+    // One send per deal at a time: the email and the DocuSeal submissions are
+    // not idempotent, so an overlapping send (double click, a second admin, a
+    // retry while this one is still running) would email the client twice and
+    // leave two live signing links. Released in `finally`.
+    if (!(await claimDealSend(invoice.dealId))) {
+      return NextResponse.json(
+        { error: "This deal's proposal is already being sent — wait a moment, then check its status before sending again.", code: "send_in_progress" },
+        { status: 409 }
+      );
+    }
+    claimedDealId = invoice.dealId;
 
-    // Build the list of contracts to send: primary (if eligible) + additionals
-    // with a template
-    const targets: SendTarget[] = [];
-    if (contract && contract.status !== "signed" && contract.contractTemplateId) {
-      targets.push({
-        kind: "primary",
-        id: contract.id,
-        templateId: contract.contractTemplateId,
-        overrideId: contract.docusealTemplateOverrideId ?? null,
-        previousSubmissionId: contract.docusealSubmissionId ?? null,
-      });
-    }
-    for (const ac of additionalContracts) {
-      if (ac.status !== "signed" && ac.contractTemplateId) {
-        targets.push({
-          kind: "additional",
-          id: ac.id,
-          templateId: ac.contractTemplateId,
-          overrideId: ac.docusealTemplateOverrideId ?? null,
-          previousSubmissionId: ac.docusealSubmissionId ?? null,
-        });
-      }
-    }
+    // The contracts to send alongside: the primary (if eligible) + additionals
+    // with a template.
+    const targets = sendContract ? await buildSendTargets(invoice.dealId, contractMode) : [];
     const anyContractEligible = targets.length > 0;
 
     const buffer = Buffer.from(await pdfFile.arrayBuffer());
@@ -311,14 +164,33 @@ export async function POST(req: NextRequest) {
       : null;
 
     const tPrepared = Date.now();
+    // The deal as it stands (its client email is compared below) and whether
+    // this invoice already went out once — both index/small-row reads.
+    const [dealBefore, invoiceStatuses] = await Promise.all([
+      findDeal(invoice.dealId),
+      getDealInvoiceStatuses([invoice.dealId]),
+    ]);
     const sent = await sendInvoiceEmail(email, buffer, safeNumber, {
       includesContract: anyContractEligible,
+      isResend: invoiceStatuses[invoice.dealId]?.status === "sent",
       cc: ccEmails.length > 0 ? ccEmails : undefined,
       additionalPdfs: additionalPdfs.length > 0
         ? additionalPdfs.map((p) => ({ buffer: p.buffer, invoiceNumber: p.invoiceNumber }))
         : undefined,
     });
     if (!sent) return NextResponse.json({ error: "Failed to send invoice email" }, { status: 500 });
+
+    // The address the proposal went to IS the deal's client email from here
+    // on: the deal's GHL lead is matched by it, later edits re-send it, and a
+    // contract resend from the contract drawer uses it. (The drawer's email
+    // used to live on the invoice only, so a corrected address never reached
+    // the deal.) Written before the contracts go out — their GHL sync reads it.
+    const emailChanged = !!dealBefore && (dealBefore.clientEmail ?? "").trim().toLowerCase() !== email.trim().toLowerCase();
+    if (emailChanged) {
+      await updateDeal(invoice.dealId, { clientEmail: email.trim() }).catch((err) =>
+        console.error("[deal-invoices/send] Deal email update failed:", err instanceof Error ? err.message : err)
+      );
+    }
     const tEmail = Date.now();
 
     // Invoice DB updates and DocuSeal contract sends are independent — run
@@ -346,9 +218,13 @@ export async function POST(req: NextRequest) {
             })
           ),
       ]).then((r) => { dbWritesMs = Date.now() - tEmail; return r; }),
-      sendContracts(targets, contractContextPromise, email, invoice.dealId)
+      sendDealContracts(targets, contractContextPromise, email, invoice.dealId)
         .then((r) => { contractsMs = Date.now() - tEmail; return r; }),
     ]);
+
+    // A contract send re-mirrors the lead itself; an invoice-only send to a
+    // new address still needs the re-bind.
+    if (emailChanged && contractOutcome.sent === 0) scheduleDealGhlSync(invoice.dealId, "deal changed");
 
     // What went out becomes a worked example for the deal-prep agent (with the
     // reviewer's corrections when the agent prepared it). Background, and only
@@ -381,5 +257,7 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     console.error("[deal-invoices/send]", err instanceof Error ? err.message : err);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+  } finally {
+    if (claimedDealId) await releaseDealSend(claimedDealId);
   }
 }

@@ -5,9 +5,10 @@
 // the CURRENT proposal state (pure rules in lib/ghlDealRules.ts):
 //   1. Contact fields "Proposal Link", "Proposal Link 2", 3, … (one per open
 //      contract, however many — a missing "Proposal Link N" is created),
-//      "Proposal Status", "Proposal Value", "Proposal Sent Date". Written
-//      FIRST, so a workflow fired by the tag below already merges the right
-//      links into its first email / SMS.
+//      "Proposal Status", "Proposal Value", "Proposal Sent Date", and — where
+//      the sub-account has them — "Proposal Closer", "Invoice Number",
+//      "Invoice Due Date". Written FIRST, so a workflow fired by the tag below
+//      already merges the right links into its first email / SMS.
 //   2. Signed → the funnel opportunity is marked Won with the deal value
 //      (paid → "Active Client" + Won, lib/ghlCrmSync.ts).
 //   3. proposal_* tags — one per status; GHL workflows trigger on "tag added":
@@ -27,6 +28,14 @@
 // a deal recreated without a calendar event still reaches its lead. Runs in
 // the background (waitUntil), never throws into the caller's write path, and
 // is a no-op when GHL isn't configured or the lead isn't in GHL.
+//
+// The same run also delivers the deal's one-time FUNNEL moves — "Showed didn't
+// close" when it closes, "Active Client" when it's paid (`opts.edge`). Those
+// are recorded as requested before the attempt and delivered once they land
+// (lib/dealGhlSyncState.ts), so a move GHL didn't take is retried by the
+// deal's next run instead of being lost. Every run's outcome — synced, lead
+// not in GHL, or which part failed — is recorded there too: it's what the Deal
+// queue's GHL flag and the invoice drawer's GHL panel show.
 
 import { waitUntil } from "@vercel/functions";
 import { describeError } from "./ghl/client";
@@ -37,6 +46,8 @@ import {
   applyTags,
   syncTargetActiveClient,
   syncTargetWon,
+  syncTargetShowedDidntClose,
+  syncTargetPaid,
   type GhlLeadTarget,
 } from "./ghlCrmSync";
 import {
@@ -45,21 +56,52 @@ import {
   proposalFieldValues,
   proposalLinkFieldName,
   proposalLinkIndex,
+  pendingFunnelEdge,
   PROPOSAL_FIELDS,
+  OPTIONAL_PROPOSAL_FIELDS,
+  DATE_PROPOSAL_FIELDS,
   type DerivedProposal,
   type ProposalFieldValues,
+  type FunnelEdge,
 } from "./ghlDealRules";
-import { businessTodayYmd } from "./businessTime";
+import { businessTodayYmd, isRealYmd } from "./businessTime";
 import { getDb, ensureMigrated } from "./db";
 import { findDeal, type DealRecord } from "./deals";
 import { findDealContractByDealId } from "./dealContracts";
 import { findAdditionalContractsByDealId } from "./dealAdditionalContracts";
+import { findDealInvoiceBrief } from "./dealInvoices";
+import { findCloser } from "./closers";
+import {
+  getDealGhlSync,
+  requestFunnelEdge,
+  markFunnelEdgeDelivered,
+  recordDealGhlSync,
+  clearDealGhlSyncOutcome,
+} from "./dealGhlSyncState";
 
 export interface DealGhlSyncOptions {
   /** A sent contract was just replaced / deleted: when nothing is open any
    *  more, still drop the open tags + clear the links (otherwise a deal whose
    *  proposal state is "none" is left alone — nothing was ever sent). */
   clearIfNone?: boolean;
+  /** The deal just closed ("showed") or was just marked paid: deliver that
+   *  one-time funnel move. It is recorded as requested BEFORE the attempt, so
+   *  a failed one is retried by this deal's later syncs (pendingFunnelEdge). */
+  edge?: FunnelEdge;
+  /** The deal's calendar event, when the caller has it — lets a GHL link be
+   *  resolved for an event the calendar hasn't discovered yet. */
+  coords?: { title: string | null; startTime: string | null; endTime: string | null };
+  /** A person asked for this run (the drawer's Retry / Sync now): a funnel
+   *  move that aged out of the automatic retry window is still delivered, and
+   *  when nothing is left to sync an earlier recorded failure is dropped. */
+  manual?: boolean;
+}
+
+/** What a sync run did. "skipped" = nothing to do (GHL off, deal gone, or a
+ *  deal with nothing to mirror) — no outcome is recorded for those. */
+export interface DealGhlSyncResult {
+  state: "synced" | "not_in_ghl" | "failed" | "skipped";
+  detail?: string;
 }
 
 interface DealState {
@@ -114,8 +156,17 @@ async function drivingDealId(clientEmail: string, excludeDealId?: string): Promi
   return rows.rows[0]?.id != null ? String(rows.rows[0].id) : null;
 }
 
-const resolveTarget = (deal: DealRecord) =>
-  resolveDealGhlContact({ dealId: deal.id, googleEventId: deal.googleEventId, clientEmail: deal.clientEmail, leadName: deal.clientName });
+const resolveTarget = (deal: DealRecord, coords?: DealGhlSyncOptions["coords"], diag?: { lookupFailed?: boolean }) =>
+  resolveDealGhlContact(
+    {
+      dealId: deal.id,
+      googleEventId: deal.googleEventId,
+      clientEmail: deal.clientEmail,
+      leadName: deal.clientName,
+      ...(coords ?? {}),
+    },
+    diag
+  );
 
 const sameTarget = (a: GhlLeadTarget, b: GhlLeadTarget) =>
   a.contactId === b.contactId && a.subAccountId === b.subAccountId;
@@ -173,16 +224,19 @@ interface FieldWrite {
  *  to come back non-empty (GHL may echo it as a timestamp). */
 function verified(w: FieldWrite, observed: string): boolean {
   if (typeof w.value === "number") return observed !== "" && Number(observed) === w.value;
-  if (w.name === PROPOSAL_FIELDS.sentDate) return w.value === "" ? observed === "" : observed !== "";
+  if (DATE_PROPOSAL_FIELDS.has(w.name)) return w.value === "" ? observed === "" : observed !== "";
   return observed === w.value;
 }
 
-async function writeProposalFields(target: GhlLeadTarget, values: ProposalFieldValues): Promise<void> {
+/** Writes the values and returns what did NOT land, as short field-name
+ *  notes (never values — they are signing links / money). */
+async function writeProposalFields(target: GhlLeadTarget, values: ProposalFieldValues): Promise<string[]> {
   const sub: GhlSubAccountId = target.subAccountId;
   const keys = (Object.keys(values.fields) as Array<keyof ProposalFieldValues["fields"]>).filter(
     (k) => values.fields[k] !== undefined
   );
-  if (keys.length === 0 && values.links === null) return;
+  if (keys.length === 0 && values.links === null) return [];
+  const problems: string[] = [];
   const fields = await listContactFields(sub);
   const idByName = new Map(fields.map((f) => [normName(f.name), f.id]));
   const writes: FieldWrite[] = [];
@@ -191,7 +245,12 @@ async function writeProposalFields(target: GhlLeadTarget, values: ProposalFieldV
     const id = idByName.get(normName(name));
     if (id) {
       writes.push({ name, id, value: values.fields[key] as string | number });
-    } else if (!warnedMissing.has(`${sub}:${name}`)) {
+      continue;
+    }
+    // A missing optional field is skipped quietly; a missing core one is why
+    // the lead's follow-ups won't carry the proposal.
+    if (!OPTIONAL_PROPOSAL_FIELDS.has(key)) problems.push(`GHL has no "${name}" field`);
+    if (!warnedMissing.has(`${sub}:${name}`)) {
       warnedMissing.add(`${sub}:${name}`);
       console.warn(`[ghl-deal-sync] contact custom field "${name}" not found (sub=${sub}) — run scripts/ghl-setup-proposal-fields.mjs`);
     }
@@ -205,6 +264,7 @@ async function writeProposalFields(target: GhlLeadTarget, values: ProposalFieldV
     for (let n = 1; n <= values.links.length; n++) {
       const id = linkIds.get(n) ?? (await ensureLinkField(n, sub));
       if (id) writes.push({ name: proposalLinkFieldName(n), id, value: values.links[n - 1] });
+      else problems.push(`GHL has no "${proposalLinkFieldName(n)}" field`);
     }
     // Slots this proposal doesn't use any more (fewer open contracts than a
     // previous send) are cleared, so no follow-up carries a dead link.
@@ -212,7 +272,7 @@ async function writeProposalFields(target: GhlLeadTarget, values: ProposalFieldV
       if (n > values.links.length) writes.push({ name: proposalLinkFieldName(n), id, value: "" });
     }
   }
-  if (writes.length === 0) return;
+  if (writes.length === 0) return problems;
   const observed = await updateContactCustomFields(
     target.contactId,
     writes.map(({ id, value }) => ({ id, value })),
@@ -222,28 +282,69 @@ async function writeProposalFields(target: GhlLeadTarget, values: ProposalFieldV
   if (failed.length > 0) {
     // Field names only — the values are signing links / money.
     console.warn(`[ghl-deal-sync] proposal field(s) did not verify after the write (sub=${sub}): ${failed.join(", ")}`);
+    problems.push(`GHL didn't keep: ${failed.join(", ")}`);
   }
+  return problems;
 }
 
-/** Steps 1 + 2: contact fields, then the opportunity. Each logs its own failure. */
-async function applyFieldsAndOpportunity(state: DealState, target: GhlLeadTarget): Promise<void> {
+/** The parts of a proposal's contact fields that live outside the contracts:
+ *  who closed it and its primary invoice. Loaded once per run. */
+interface DealExtras {
+  closerName: string | null;
+  invoiceNumber: string | null;
+  invoiceDueYmd: string | null;
+}
+
+async function loadExtras(deal: DealRecord): Promise<DealExtras> {
+  const [closer, invoice] = await Promise.all([
+    findCloser(deal.closerId).catch(() => null),
+    findDealInvoiceBrief(deal.id).catch(() => null),
+  ]);
+  const due = (invoice?.dueDate ?? "").slice(0, 10);
+  return {
+    // The House closer is a system row, not a person a workflow could text.
+    closerName: closer && !closer.isSystem ? closer.displayName : null,
+    invoiceNumber: invoice?.invoiceNumber ?? null,
+    invoiceDueYmd: isRealYmd(due) ? due : null,
+  };
+}
+
+/** Steps 1 + 2: contact fields, then the opportunity. Each logs its own
+ *  failure and adds a short note to `problems`. `skipOpportunity`: this run
+ *  already made a funnel move — the opportunity is left alone here. */
+async function applyFieldsAndOpportunity(
+  state: DealState,
+  target: GhlLeadTarget,
+  extras: DealExtras,
+  problems: Set<string>,
+  skipOpportunity: boolean
+): Promise<void> {
   const { deal, proposal } = state;
   const values = proposalFieldValues(proposal, {
     dealValueCents: deal.dealValue,
     sentDateYmd: proposal.sentAt ? businessTodayYmd(new Date(proposal.sentAt)) : null,
+    ...extras,
   });
-  await writeProposalFields(target, values).catch((err) =>
-    console.error(`[ghl-deal-sync] proposal field write failed (sub=${target.subAccountId}):`, describeError(err))
-  );
+  try {
+    for (const note of await writeProposalFields(target, values)) problems.add(note);
+  } catch (err) {
+    console.error(`[ghl-deal-sync] proposal field write failed (sub=${target.subAccountId}):`, describeError(err));
+    problems.add("contact fields not written");
+  }
 
+  if (skipOpportunity) return;
   // Opportunity before the tags: a workflow keyed on proposal_signed then
   // sees an opportunity that is already Won.
   const lead = { leadName: deal.clientName, dealValueCents: deal.dealValue };
   try {
-    if (deal.paidStatus === "paid") await syncTargetActiveClient(target, lead);
-    else if (proposal.state === "signed") await syncTargetWon(target, lead);
+    if (deal.paidStatus === "paid") {
+      if ((await syncTargetActiveClient(target, lead)) === false) problems.add("opportunity not updated");
+    } else if (proposal.state === "signed") {
+      await syncTargetWon(target, lead);
+    }
   } catch (err) {
     console.error(`[ghl-deal-sync] opportunity update failed (sub=${target.subAccountId}):`, describeError(err));
+    problems.add("opportunity not updated");
   }
 }
 
@@ -251,14 +352,67 @@ const nothingToMirror = (s: DealState, opts: DealGhlSyncOptions) =>
   s.proposal.state === "none" && s.deal.paidStatus !== "paid" && !opts.clearIfNone;
 
 /**
- * Bring the lead's GHL contact in line with the proposal state of `dealId` —
- * or of the lead's more recently sent deal, when there is one. Throws only on
- * unexpected errors (DB); GHL failures are logged per step.
+ * Steps 1–3 for one deal on its resolved contact. Re-reads before the tags
+ * and after them: if the deal moved on while we were writing (a view and a
+ * signature webhook landing back to back on two instances), redo the run with
+ * the newer state — a slower, older run must not add a stale tag (tags fire
+ * workflows) or leave one behind. The last pass always writes its tags, so a
+ * deal that keeps moving still lands. Returns the state it finished on.
  */
-export async function syncDealToGhl(dealId: string, opts: DealGhlSyncOptions = {}): Promise<void> {
-  if (!isAnyGhlConfigured()) return;
+async function mirrorProposal(
+  dealId: string,
+  initial: DealState,
+  target: GhlLeadTarget,
+  problems: Set<string>,
+  skipOpportunity: boolean
+): Promise<DealState> {
+  let state = initial;
+  const extras = state.proposal.state === "none"
+    ? { closerName: null, invoiceNumber: null, invoiceDueYmd: null }
+    : await loadExtras(state.deal);
+  const PASSES = 3;
+  for (let pass = 1; pass <= PASSES; pass++) {
+    await applyFieldsAndOpportunity(state, target, extras, problems, skipOpportunity);
+    const beforeTags = await loadState(dealId);
+    if (!beforeTags) return state;
+    if (stateKey(beforeTags) !== stateKey(state) && pass < PASSES) {
+      state = beforeTags;
+      continue;
+    }
+    state = beforeTags;
+    const plan = proposalTagPlan(state.proposal.state);
+    if ((await applyTags(target, plan.add, plan.remove)) === false) problems.add("tags not updated");
+    const after = await loadState(dealId);
+    if (!after || stateKey(after) === stateKey(state)) return state;
+    state = after;
+  }
+  return state;
+}
+
+/**
+ * Bring the lead's GHL contact in line with `dealId`: deliver a funnel move it
+ * still owes (the deal closed / was paid), then mirror the proposal state —
+ * its own, or the lead's more recently sent deal's when there is one. The
+ * outcome is recorded (lib/dealGhlSyncState.ts) for the Deal queue. Throws
+ * only on unexpected errors (DB); GHL failures are logged per step.
+ */
+export async function syncDealToGhl(dealId: string, opts: DealGhlSyncOptions = {}): Promise<DealGhlSyncResult> {
+  if (!isAnyGhlConfigured()) return { state: "skipped" };
+  const requestedId = dealId;
+  const manual = !!opts.manual;
   let state = await loadState(dealId);
-  if (!state) return;
+  if (!state) return { state: "skipped" };
+  const own = state;
+
+  if (opts.edge) {
+    await requestFunnelEdge(requestedId, opts.edge).catch((err) =>
+      console.error("[ghl-deal-sync] recording the funnel move failed:", describeError(err))
+    );
+  }
+  const row = await getDealGhlSync(requestedId).catch(() => null);
+  const edge = pendingFunnelEdge(row, own.deal, own.proposal.state, Date.now(), { ignoreWindow: manual });
+  // Set when a GHL lookup errored while finding the lead.
+  const diag: { lookupFailed?: boolean } = {};
 
   let target: GhlLeadTarget | null | undefined; // undefined = not resolved yet
   if (state.deal.clientEmail) {
@@ -266,12 +420,12 @@ export async function syncDealToGhl(dealId: string, opts: DealGhlSyncOptions = {
     if (driving && driving !== dealId) {
       const newer = await loadState(driving);
       if (newer && !nothingToMirror(newer, {})) {
-        const [own, theirs] = await Promise.all([resolveTarget(state.deal), resolveTarget(newer.deal)]);
-        target = own;
+        const [mine, theirs] = await Promise.all([resolveTarget(own.deal, opts.coords, diag), resolveTarget(newer.deal)]);
+        target = mine;
         // Hand over only when both deals are the SAME GHL contact — the same
         // email can be a lead in each sub-account, and each contact mirrors
         // its own deals.
-        if (own && theirs && sameTarget(own, theirs)) {
+        if (mine && theirs && sameTarget(mine, theirs)) {
           dealId = driving;
           state = newer;
           opts = {}; // the newer deal's own state decides; nothing of it was cleared
@@ -279,32 +433,73 @@ export async function syncDealToGhl(dealId: string, opts: DealGhlSyncOptions = {
       }
     }
   }
-  if (nothingToMirror(state, opts)) return; // never sent — no GHL calls at all
-
-  if (target === undefined) target = await resolveTarget(state.deal);
-  if (!target) return; // lead not in GHL (or ambiguous — logged)
-
-  // Re-read before the tags and after them: if the deal moved on while we
-  // were writing (a view and a signature webhook landing back to back on two
-  // instances), redo the run with the newer state — a slower, older run must
-  // not add a stale tag (tags fire workflows) or leave one behind. The last
-  // pass always writes its tags, so a deal that keeps moving still lands.
-  const PASSES = 3;
-  for (let pass = 1; pass <= PASSES; pass++) {
-    await applyFieldsAndOpportunity(state, target);
-    const beforeTags = await loadState(dealId);
-    if (!beforeTags) return;
-    if (stateKey(beforeTags) !== stateKey(state) && pass < PASSES) {
-      state = beforeTags;
-      continue;
+  const mirror = !nothingToMirror(state, opts);
+  if (!mirror && !edge) {
+    // Never sent, nothing owed — no GHL calls at all. A person's retry that
+    // finds nothing left to do drops an earlier failure: there is nothing to
+    // retry any more, and the Deal queue's flag must not stay up for good.
+    if (manual && row?.state === "failed") {
+      await clearDealGhlSyncOutcome(requestedId).catch((err) =>
+        console.error("[ghl-deal-sync] clearing the recorded failure failed:", describeError(err))
+      );
     }
-    state = beforeTags;
-    const plan = proposalTagPlan(state.proposal.state);
-    await applyTags(target, plan.add, plan.remove);
-    const after = await loadState(dealId);
-    if (!after || stateKey(after) === stateKey(state)) return;
-    state = after;
+    return { state: "skipped" };
   }
+
+  // Either way this is the REQUESTED deal's contact (a hand-over only happens
+  // onto the same one).
+  if (target === undefined) target = await resolveTarget(own.deal, opts.coords, diag);
+
+  const finish = async (result: DealGhlSyncResult, proposalState: string): Promise<DealGhlSyncResult> => {
+    await recordDealGhlSync(requestedId, {
+      state: result.state as "synced" | "not_in_ghl" | "failed",
+      detail: result.detail ?? null,
+      subAccountId: target?.subAccountId ?? null,
+      via: target?.via ?? null,
+      proposalState,
+    }).catch((err) => console.error("[ghl-deal-sync] recording the outcome failed:", describeError(err)));
+    return result;
+  };
+
+  if (!target) {
+    // GHL couldn't be searched — a failure to retry, not "this lead isn't in GHL".
+    if (diag.lookupFailed) {
+      return finish({ state: "failed", detail: "GHL couldn't be searched for this lead" }, own.proposal.state);
+    }
+    // Lead not in GHL, or ambiguous (logged by the resolver).
+    return finish(
+      { state: "not_in_ghl", detail: "No GHL contact matches this deal's calendar event or client email" },
+      own.proposal.state
+    );
+  }
+
+  const problems = new Set<string>();
+  if (edge) {
+    const lead = { leadName: own.deal.clientName, dealValueCents: own.deal.dealValue };
+    const landed = await (edge === "paid" ? syncTargetPaid(target, lead) : syncTargetShowedDidntClose(target, lead)).catch(
+      (err) => {
+        console.error(`[ghl-deal-sync] funnel move failed (sub=${target?.subAccountId}):`, describeError(err));
+        return false;
+      }
+    );
+    if (landed) {
+      await markFunnelEdgeDelivered(requestedId, edge).catch((err) =>
+        console.error("[ghl-deal-sync] recording the delivered funnel move failed:", describeError(err))
+      );
+    } else {
+      problems.add(edge === "paid" ? "not moved to Active Client" : "not moved to Showed didn't close");
+    }
+  }
+
+  // A run that just made a funnel move leaves the opportunity alone in the
+  // mirror: GHL's search can lag its own writes, so the "Active Client" / Won
+  // step would not see the opportunity that move created and create a second.
+  if (mirror) state = await mirrorProposal(dealId, state, target, problems, !!edge);
+
+  return finish(
+    problems.size > 0 ? { state: "failed", detail: Array.from(problems).join("; ") } : { state: "synced" },
+    state.proposal.state
+  );
 }
 
 /** What a deal looked like for GHL — captured BEFORE deleting it (its
@@ -332,7 +527,10 @@ async function syncAfterDealDeleted(snapshot: DealState): Promise<void> {
     const next = nextId ? await loadState(nextId) : null;
     if (next) {
       const theirs = await resolveTarget(next.deal);
-      if (theirs && sameTarget(theirs, target)) return syncDealToGhl(next.deal.id);
+      if (theirs && sameTarget(theirs, target)) {
+        await syncDealToGhl(next.deal.id);
+        return;
+      }
     }
   }
   const none: DerivedProposal = { state: "none", links: [], sentAt: null };
@@ -347,29 +545,55 @@ async function syncAfterDealDeleted(snapshot: DealState): Promise<void> {
 // often arrive in bursts: form.started + form.viewed).
 const chains = new Map<string, Promise<void>>();
 
-function enqueue(key: string, reason: string, run: () => Promise<void>): void {
+function enqueue<T>(key: string, reason: string, run: () => Promise<T>, onError: T): Promise<T> {
   const prev = chains.get(key) ?? Promise.resolve();
-  const next = prev
-    .then(run)
-    .catch((err) => console.error(`[ghl-deal-sync] sync failed (${reason}):`, describeError(err)));
+  const result = prev.then(run).catch((err) => {
+    console.error(`[ghl-deal-sync] sync failed (${reason}):`, describeError(err));
+    return onError;
+  });
+  const next = result.then(() => undefined);
   chains.set(key, next);
   void next.finally(() => {
     if (chains.get(key) === next) chains.delete(key);
   });
   waitUntil(next);
+  return result;
 }
 
 /**
- * Background `syncDealToGhl` (kept alive via waitUntil). Never throws into
- * the caller. Call after any write that changes a deal's contracts.
+ * `syncDealToGhl`, serialized per deal and kept alive via waitUntil. Never
+ * rejects. Await it when the caller wants to show the outcome (the drawer's
+ * GHL panel); otherwise use scheduleDealGhlSync.
+ */
+export function runDealGhlSync(dealId: string, reason: string, opts: DealGhlSyncOptions = {}): Promise<DealGhlSyncResult> {
+  const crashed: DealGhlSyncResult = { state: "failed", detail: "The sync hit an unexpected error" };
+  return enqueue(
+    dealId,
+    reason,
+    () =>
+      syncDealToGhl(dealId, opts).catch(async (err) => {
+        // Recorded like any other failure — otherwise the queue and the drawer
+        // keep showing the outcome of the run BEFORE this one.
+        console.error(`[ghl-deal-sync] sync failed (${reason}):`, describeError(err));
+        await recordDealGhlSync(dealId, { state: "failed", detail: crashed.detail }).catch(() => {});
+        return crashed;
+      }),
+    crashed
+  );
+}
+
+/**
+ * Background `syncDealToGhl`. Never throws into the caller. Call after any
+ * write that changes a deal's contracts, and — with `edge` — when a deal
+ * closes or is marked paid.
  */
 export function scheduleDealGhlSync(dealId: string, reason: string, opts: DealGhlSyncOptions = {}): void {
-  enqueue(dealId, reason, () => syncDealToGhl(dealId, opts));
+  void runDealGhlSync(dealId, reason, opts);
 }
 
 /** Background follow-up to a deal deletion — pass `snapshotDealForGhl(id)`
  *  taken before the delete. No-op for null. */
 export function scheduleDeletedDealGhlSync(snapshot: DealState | null): void {
   if (!snapshot) return;
-  enqueue(snapshot.deal.id, "deal deleted", () => syncAfterDealDeleted(snapshot));
+  void enqueue(snapshot.deal.id, "deal deleted", () => syncAfterDealDeleted(snapshot), undefined);
 }

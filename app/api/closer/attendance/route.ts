@@ -10,12 +10,13 @@ import {
   setEventAttendance,
   getAttendanceByCloser,
   deleteEventAttendance,
+  getLatestAttendanceByEvent,
 } from "@/lib/eventAttendance";
 import {
   syncEventAttendanceToGhl,
   type SyncResult,
 } from "@/lib/attendanceSync";
-import { bestEffortSyncShowedDidntClose } from "@/lib/ghlCrmSync";
+import { bestEffortSyncShowedDidntClose, bestEffortUndoShowed, type FunnelSyncOutcome } from "@/lib/ghlCrmSync";
 import { businessTodayYmd } from "@/lib/businessTime";
 
 export async function GET() {
@@ -76,6 +77,12 @@ export async function PATCH(request: Request) {
   const startMs = body.eventStart ? Date.parse(body.eventStart) : NaN;
   const eventDate = Number.isNaN(startMs) ? null : businessTodayYmd(new Date(startMs));
 
+  // Was this event marked "showed" until now? Only then does a no-show have a
+  // GHL funnel move to take back (step 3).
+  const wasShowed =
+    showStatus === "no_show" &&
+    (await getLatestAttendanceByEvent([eventId]).catch(() => ({} as Record<string, string>)))[eventId] === "showed";
+
   // Step 1: write dashboard side. Succeeds even if GHL is unreachable.
   try {
     await setEventAttendance(eventId, session.closerId, showStatus, eventDate);
@@ -109,17 +116,22 @@ export async function PATCH(request: Request) {
     };
   }
 
-  // Step 3: CRM funnel sync. Only a "showed" mark advances the lead to the
-  // "Showed didn't close" stage + tag — a no-show leaves the funnel untouched.
-  // Best-effort and self-catching; never affects the dashboard write.
+  // Step 3: CRM funnel sync. A "showed" mark advances the lead to the "Showed
+  // didn't close" stage + tag; a no-show takes that back when the event had
+  // been marked showed by mistake. Best-effort and self-catching; never
+  // affects the dashboard write. The outcome is returned so the calendar can
+  // tell the closer when GHL didn't take it.
+  let funnel: FunnelSyncOutcome | null = null;
   if (showStatus === "showed") {
-    await bestEffortSyncShowedDidntClose({
+    funnel = await bestEffortSyncShowedDidntClose({
       googleEventId: eventId,
       title: body.eventTitle ?? null,
       startTime: body.eventStart ?? null,
       endTime: body.eventEnd ?? null,
       leadName: body.eventTitle ?? null,
     });
+  } else if (wasShowed) {
+    await bestEffortUndoShowed({ googleEventId: eventId });
   }
 
   return NextResponse.json({
@@ -131,6 +143,7 @@ export async function PATCH(request: Request) {
         syncState: sync.syncState,
         ghlStatus: sync.ghlStatus,
       },
+      funnel,
     },
   });
 }
@@ -146,6 +159,9 @@ export async function DELETE(request: Request) {
   if (!eventId) {
     return NextResponse.json({ error: "eventId is required" }, { status: 400 });
   }
+
+  const wasShowed =
+    (await getLatestAttendanceByEvent([eventId]).catch(() => ({} as Record<string, string>)))[eventId] === "showed";
 
   // Step 1: clear the dashboard row.
   try {
@@ -182,6 +198,13 @@ export async function DELETE(request: Request) {
       subAccountId: null,
       error: err instanceof Error ? err.message : String(err),
     };
+  }
+
+  // Clearing a mistaken "showed" takes the GHL funnel signal back too — unless
+  // a teammate's showed mark still stands for this event.
+  if (wasShowed) {
+    const latest = await getLatestAttendanceByEvent([eventId]).catch(() => ({} as Record<string, string>));
+    if (latest[eventId] !== "showed") await bestEffortUndoShowed({ googleEventId: eventId });
   }
 
   return NextResponse.json({

@@ -107,6 +107,8 @@ async function searchContactsPage(
         sort: [{ field: "dateAdded", direction: "desc" }],
       },
       subAccountId,
+      // A search, not a write: bulk contact pages must not jump the queue.
+      readOnly: true,
     }
   );
   return {

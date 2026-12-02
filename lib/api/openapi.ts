@@ -640,6 +640,8 @@ export const openApiSpec: OpenApiSpec = {
         requestBody: { schema: dealBody },
       }),
       delete: op("deleteDeal", "Delete a deal", "closer", "closer:delete", {
+        description:
+          "Deletes the deal with its invoices and contracts. Signing links still out for it are withdrawn (their DocuSeal submissions archived). No GHL writes.",
         parameters: [pathParam("id", "Deal id")],
       }),
     },

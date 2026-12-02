@@ -1,24 +1,19 @@
 export const dynamic = "force-dynamic";
-// A status→closed transition runs a best-effort GHL attendance push, whose
-// round-trip can take a few seconds under rate limiting (the CRM funnel moves
-// run in the background after the write).
+// A status→closed transition generates the deal's paperwork in the request;
+// every GHL write (attendance push, funnel moves) runs in the background.
 export const maxDuration = 30;
 
 import { NextResponse } from "next/server";
 import { waitUntil } from "@vercel/functions";
 import { getAdminSession } from "@/lib/adminSession";
 import { findAdmin } from "@/lib/admins";
-import { readDeals, findDeal, updateDeal, deleteDeal, sanitizeCcEmails, type DealStatus } from "@/lib/deals";
+import { readDeals, readDealsByIds, findDeal, updateDeal, deleteDeal, sanitizeCcEmails, type DealStatus } from "@/lib/deals";
 import { logAuditEvent } from "@/lib/auditLog";
 import { setEventAttendance } from "@/lib/eventAttendance";
 import { bestEffortPushAttendanceToGhl } from "@/lib/attendanceSync";
-import {
-  bestEffortSyncShowedDidntClose,
-  bestEffortSyncActiveClient,
-} from "@/lib/ghlCrmSync";
 import { getDealInvoiceStatuses, syncDealInvoiceEmail } from "@/lib/dealInvoices";
 import { getDealContractStatuses } from "@/lib/dealContracts";
-import { ensureDealPaperwork } from "@/lib/dealPaperwork";
+import { ensureDealPaperwork, listAttentionCandidateDealIds } from "@/lib/dealPaperwork";
 import { isSetterTier } from "@/lib/appointments";
 import { readClosers, findCloser, HOUSE_CLOSER_ID, ensureHouseCloser } from "@/lib/closers";
 import { requireDealReviewer } from "@/lib/api/dealDraftActor";
@@ -27,6 +22,14 @@ import { checkDealDraftReferences } from "@/lib/dealDraftApproval";
 import { createAdminDeal } from "@/lib/dealCreation";
 import { scheduleDealPrepSync, getDealPrepBadges } from "@/lib/dealPrep";
 import { snapshotDealForGhl, scheduleDeletedDealGhlSync, scheduleDealGhlSync } from "@/lib/ghlDealSync";
+import { getDealGhlSyncStates } from "@/lib/dealGhlSyncState";
+import {
+  openSubmissionIdsForDeal,
+  scheduleArchiveSubmissions,
+  syncDealStatusWithContracts,
+} from "@/lib/dealContractLifecycle";
+import { isAwaitingSignature, dealAttention } from "@/lib/dealContractRules";
+import { isValidEmail } from "@/lib/invoice/email";
 
 function unauthorized() {
   return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -56,7 +59,13 @@ export async function GET(request: Request) {
   const since = sinceRaw && dateRe.test(sinceRaw) ? sinceRaw : undefined;
   const until = untilRaw && dateRe.test(untilRaw) ? untilRaw : undefined;
 
-  let deals = await readDeals({ since, until });
+  // `attention=1`: everything still waiting on an admin, from EVERY month (the
+  // month window would hide last month's unsent deals on the 1st). Candidates
+  // come from the paperwork tables; rows nothing is owed on are dropped below.
+  const attentionOnly = searchParams.get("attention") === "1";
+  let deals = attentionOnly
+    ? await readDealsByIds(await listAttentionCandidateDealIds())
+    : await readDeals({ since, until });
 
   // Hide in-flight deals from the admin queue. Closers manage them in their
   // own portal; they only land here once they're closed (with a generated
@@ -83,15 +92,37 @@ export async function GET(request: Request) {
 
   // Attach invoice/contract statuses and closer names
   const dealIds = deals.map((d) => d.id);
-  const [invoiceStatuses, contractStatuses, closers, prepBadges] = await Promise.all([
+  const [invoiceStatuses, contractStatuses, closers, prepBadges, ghlSync] = await Promise.all([
     getDealInvoiceStatuses(dealIds),
     getDealContractStatuses(dealIds),
     readClosers({ includeSystem: true }),
     getDealPrepBadges(dealIds),
+    getDealGhlSyncStates(dealIds).catch(() => ({} as Awaited<ReturnType<typeof getDealGhlSyncStates>>)),
   ]);
+
+  // Heal on read: a deal still "pending signature" although its contracts
+  // already have an outcome (signed — any of them —, declined, expired).
+  // Before the deal status followed ALL contracts, an outcome on an additional
+  // contract left the deal stuck here, out of the payout import. Only deals
+  // with a real outcome: a status an admin set by hand is left alone.
+  const settled = deals.filter((d) => {
+    const contract = contractStatuses[d.id]?.status;
+    return d.status === "pending_signature" && !!contract && contract !== "pending" && !isAwaitingSignature(contract);
+  });
+  if (settled.length > 0) {
+    for (const d of settled) d.status = "closed";
+    // Re-read at write time (never throws): a contract resent between this
+    // read and the write must not leave the deal closed with a proposal out.
+    waitUntil(Promise.all(settled.map((d) => syncDealStatusWithContracts(d.id))));
+  }
   // closers list already contains setter-role rows (setters live in the
   // closers table), so one name map covers both closer_id and setter_id.
   const closerNameMap = new Map(closers.map((c) => [c.id, c.displayName]));
+  const now = Date.now();
+  const ageDaysOf = (d: { closingDate: string | null; createdAt: string }) => {
+    const at = Date.parse(d.closingDate || d.createdAt);
+    return Number.isFinite(at) ? Math.floor((now - at) / 86_400_000) : null;
+  };
   const dealsWithStatuses = deals.map((d) => ({
     ...d,
     invoiceStatus: invoiceStatuses[d.id]?.status ?? null,
@@ -99,6 +130,19 @@ export async function GET(request: Request) {
     contractStatus: contractStatuses[d.id]?.status ?? null,
     // Deal-prep agent state — only meaningful while the invoice is a draft.
     agentPrep: invoiceStatuses[d.id]?.status === "draft" ? (prepBadges[d.id] ?? null) : null,
+    // What the last GHL sync did for this deal's lead (null = never synced).
+    ghlSync: ghlSync[d.id]
+      ? { state: ghlSync[d.id].state, detail: ghlSync[d.id].detail, subAccountId: ghlSync[d.id].subAccountId }
+      : null,
+    // What this deal still needs from an admin (empty = nothing).
+    attention: dealAttention({
+      status: d.status,
+      invoiceStatus: invoiceStatuses[d.id]?.status ?? null,
+      contractStatus: contractStatuses[d.id]?.status ?? null,
+      hasUnsentContract: contractStatuses[d.id]?.hasUnsent ?? false,
+      clientEmail: d.clientEmail,
+      ageDays: ageDaysOf(d),
+    }),
     closerName: closerNameMap.get(d.closerId) ?? null,
     setterName: d.setterId ? (closerNameMap.get(d.setterId) ?? null) : null,
     originalCloserName:
@@ -107,7 +151,9 @@ export async function GET(request: Request) {
         : null,
   }));
 
-  return NextResponse.json({ data: dealsWithStatuses });
+  return NextResponse.json({
+    data: attentionOnly ? dealsWithStatuses.filter((d) => d.attention.length > 0) : dealsWithStatuses,
+  });
 }
 
 /**
@@ -223,7 +269,13 @@ export async function PATCH(request: Request) {
     }
     if (body.notes !== undefined) changes.notes = body.notes ? String(body.notes).trim() : null;
     if (body.clientUserId !== undefined) changes.clientUserId = body.clientUserId ? String(body.clientUserId).trim() : null;
-    if (body.clientEmail !== undefined) changes.clientEmail = body.clientEmail ? String(body.clientEmail).trim() : null;
+    if (body.clientEmail !== undefined) {
+      const email = body.clientEmail ? String(body.clientEmail).trim() : "";
+      if (email && !isValidEmail(email)) {
+        return NextResponse.json({ error: "Invalid client email" }, { status: 400 });
+      }
+      changes.clientEmail = email || null;
+    }
     if (body.paymentType !== undefined) changes.paymentType = String(body.paymentType).trim() || "local";
     if (body.brandName !== undefined) changes.brandName = body.brandName ? String(body.brandName).trim() : null;
     if (body.website !== undefined) changes.website = body.website ? String(body.website).trim() : null;
@@ -264,47 +316,46 @@ export async function PATCH(request: Request) {
       changes.setterOverride = true;
     }
 
-    // Who the lead is in GHL: the deal's own event, else (a deal recreated
-    // without one, or entered by an admin) a related deal's event or the
-    // client email — see resolveDealGhlContact.
-    const ghlLead = {
-      dealId: deal.id,
-      googleEventId: deal.googleEventId,
-      clientEmail: changes.clientEmail !== undefined ? changes.clientEmail : deal.clientEmail,
-      leadName: changes.clientName ?? deal.clientName,
-      dealValueCents: changes.dealValue ?? deal.dealValue,
-    };
+    // Auto-show on the transition INTO the queue (not on every re-save): a
+    // calendar-linked deal that closed means the lead showed. Decided here,
+    // from the stored status — the edit form re-sends every field, so nothing
+    // it sends may switch this off.
+    const wasInQueue = deal.status === "closed" || deal.status === "pending_signature";
+    const becameClosed = changes.status === "closed" && !wasInQueue;
+    const autoShow = becameClosed && !!deal.googleEventId && changes.showStatus !== "no_show";
+    if (autoShow) changes.showStatus = "showed";
 
-    // Auto-show: if changing to closed and deal has a calendar link, mark as showed
-    if (changes.status === "closed" && deal.googleEventId && !changes.showStatus) {
-      changes.showStatus = "showed";
-      await setEventAttendance(deal.googleEventId, deal.closerId, "showed");
-      await bestEffortPushAttendanceToGhl({
-        googleEventId: deal.googleEventId,
-        dashboardStatus: "showed",
-      });
-    }
     await updateDeal(id, changes);
 
-    // GHL funnel moves run AFTER the write and in the background: GHL latency
-    // (429 backoff) must never cost the admin their edit. Both never throw.
+    // Everything below is a follow-up to an edit that already landed — none of
+    // it may fail the request, and GHL latency (429 backoff) must never cost
+    // the admin their edit: GHL writes run in the background.
+    if (autoShow && deal.googleEventId) {
+      try {
+        await setEventAttendance(deal.googleEventId, deal.closerId, "showed");
+      } catch (err) {
+        console.error("[admin/deals PATCH] attendance write failed:", err);
+      }
+      waitUntil(bestEffortPushAttendanceToGhl({ googleEventId: deal.googleEventId, dashboardStatus: "showed" }));
+    }
+
+    // The lead's GHL contact follows through the deal sync (it finds them by
+    // the deal's event, a related deal's event or the client email — see
+    // resolveDealGhlContact — and records what it did for the queue's chip):
     //  - "Showed didn't close" (tag + stage + value) on the transition INTO
-    //    closed only — the edit form re-sends status on every save, and a
-    //    re-save must not yank a lead back from wherever the team moved them.
-    //    Skipped when this same request also marks the deal paid: "Active
-    //    Client" supersedes it (running both would race GHL's create→search
-    //    consistency into a duplicate opportunity).
+    //    closed only — a re-save must not yank a lead back from wherever the
+    //    team moved them. Skipped when this same request also marks the deal
+    //    paid: "Active Client" supersedes it (running both would race GHL's
+    //    create→search consistency into a duplicate opportunity).
     //  - Paid (unpaid→paid edge only) → "Active Client", Won with the value.
-    const becameClosed = changes.status === "closed" && deal.status !== "closed";
-    if (becameClosed && changes.paidStatus !== "paid") {
-      waitUntil(bestEffortSyncShowedDidntClose(ghlLead));
-    }
-    if (changes.paidStatus === "paid" && deal.paidStatus !== "paid") {
-      waitUntil(bestEffortSyncActiveClient(ghlLead));
-    }
-    // Value / email feed the lead's "Proposal Value" + which contact the deal
-    // binds to — re-mirror (a no-op for a deal whose proposal was never sent).
-    if (
+    //  - Value / email feed the lead's "Proposal Value" + which contact the
+    //    deal binds to — re-mirror (a no-op for a deal never sent).
+    const becamePaid = changes.paidStatus === "paid" && deal.paidStatus !== "paid";
+    if (becamePaid) {
+      scheduleDealGhlSync(id, "deal paid", { edge: "paid" });
+    } else if (becameClosed) {
+      scheduleDealGhlSync(id, "deal closed", { edge: "showed" });
+    } else if (
       (changes.dealValue !== undefined && changes.dealValue !== deal.dealValue) ||
       (changes.clientEmail !== undefined && changes.clientEmail !== deal.clientEmail)
     ) {
@@ -352,11 +403,15 @@ export async function DELETE(request: Request) {
 
     const deal = await findDeal(id);
     // Captured BEFORE the delete (contracts go with the deal): an open
-    // proposal must stop driving the lead's GHL follow-ups.
-    const ghlSnapshot = deal ? await snapshotDealForGhl(id) : null;
+    // proposal must stop driving the lead's GHL follow-ups, and its DocuSeal
+    // signing links must stop working.
+    const [ghlSnapshot, openSubmissions] = deal
+      ? await Promise.all([snapshotDealForGhl(id), openSubmissionIdsForDeal(id)])
+      : [null, [] as number[]];
     const deleted = await deleteDeal(id);
     if (!deleted) return NextResponse.json({ error: "Deal not found" }, { status: 404 });
     scheduleDeletedDealGhlSync(ghlSnapshot);
+    scheduleArchiveSubmissions(openSubmissions);
 
     logAuditEvent({
       adminId: admin.id,

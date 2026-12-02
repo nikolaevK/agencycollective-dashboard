@@ -33,9 +33,26 @@ export const PROPOSAL_FIELDS = {
   value: "Proposal Value",
   /** Date — when the open proposal was (last) sent, business-timezone day. */
   sentDate: "Proposal Sent Date",
+  /** Single Line — the deal's closer ({{contact.proposal_closer}}). */
+  closer: "Proposal Closer",
+  /** Single Line — the deal's primary invoice number. */
+  invoiceNumber: "Invoice Number",
+  /** Date — the primary invoice's due date. */
+  invoiceDueDate: "Invoice Due Date",
 } as const;
 
 export type ProposalFieldKey = keyof typeof PROPOSAL_FIELDS;
+
+/** Fields a sub-account may simply not have: skipped quietly when missing
+ *  (the four proposal fields above them are what the workflows depend on). */
+export const OPTIONAL_PROPOSAL_FIELDS: ReadonlySet<ProposalFieldKey> = new Set(["closer", "invoiceNumber", "invoiceDueDate"]);
+
+/** GHL date fields — a write only has to read back non-empty (GHL may echo a
+ *  timestamp instead of the yyyy-mm-dd we sent). */
+export const DATE_PROPOSAL_FIELDS: ReadonlySet<string> = new Set([
+  PROPOSAL_FIELDS.sentDate,
+  PROPOSAL_FIELDS.invoiceDueDate,
+]);
 
 /** The field holding the n-th open contract's link (1-based): "Proposal Link",
  *  "Proposal Link 2", "Proposal Link 3", … — as many as the lead has. */
@@ -155,12 +172,23 @@ export interface ProposalFieldValues {
  */
 export function proposalFieldValues(
   d: DerivedProposal,
-  ctx: { dealValueCents: number | null | undefined; sentDateYmd: string | null }
+  ctx: {
+    dealValueCents: number | null | undefined;
+    sentDateYmd: string | null;
+    /** Who closed the deal, and its primary invoice — written whenever a
+     *  proposal exists (left out when unknown, never blanked). */
+    closerName?: string | null;
+    invoiceNumber?: string | null;
+    invoiceDueYmd?: string | null;
+  }
 ): ProposalFieldValues {
   if (d.state === "none") return { fields: { status: "" }, links: [] };
   const fields: ProposalFieldValues["fields"] = { status: PROPOSAL_STATUS_LABEL[d.state] };
   const value = ghlMonetaryValue(ctx.dealValueCents);
   if (value !== null) fields.value = value;
+  if (ctx.closerName?.trim()) fields.closer = ctx.closerName.trim();
+  if (ctx.invoiceNumber?.trim()) fields.invoiceNumber = ctx.invoiceNumber.trim();
+  if (ctx.invoiceDueYmd) fields.invoiceDueDate = ctx.invoiceDueYmd;
   if (d.state !== "sent" && d.state !== "viewed") return { fields, links: null };
   if (ctx.sentDateYmd) fields.sentDate = ctx.sentDateYmd;
   return { fields, links: d.links };
@@ -171,4 +199,59 @@ export function proposalFieldValues(
 export function ghlMonetaryValue(cents: number | null | undefined): number | null {
   if (typeof cents !== "number" || !Number.isFinite(cents) || cents <= 0) return null;
   return Math.round(cents) / 100;
+}
+
+// ── What the last sync of a deal did (table deal_ghl_sync) ───────────────
+
+export type DealGhlSyncStateName = "synced" | "not_in_ghl" | "failed";
+
+/** The one-time funnel moves: the deal closed ("Showed didn't close") or was
+ *  paid ("Active Client"). */
+export type FunnelEdge = "showed" | "paid";
+
+export interface DealGhlSyncRow {
+  dealId: string;
+  /** Null while only a funnel move has been requested (no sync outcome yet). */
+  state: DealGhlSyncStateName | null;
+  detail: string | null;
+  subAccountId: string | null;
+  via: string | null;
+  proposalState: string | null;
+  showedRequestedAt: string | null;
+  showedAt: string | null;
+  paidRequestedAt: string | null;
+  paidAt: string | null;
+  syncedAt: string | null;
+  updatedAt: string | null;
+}
+
+/** How long an undelivered funnel move keeps being retried. After that a
+ *  person may well have moved the lead by hand, and a late retry would drag
+ *  them back. */
+export const FUNNEL_EDGE_RETRY_MS = 72 * 60 * 60 * 1000;
+
+/**
+ * The funnel move a deal's sync still owes GHL, if any. Paid wins over
+ * showed ("Active Client" supersedes "Showed didn't close"); a signed deal no
+ * longer needs the showed move (signing marks the opportunity Won).
+ * `ignoreWindow`: a person pressed Retry — the retry window only guards the
+ * AUTOMATIC retries, so their run still delivers a move that aged out.
+ */
+export function pendingFunnelEdge(
+  row: Pick<DealGhlSyncRow, "showedRequestedAt" | "showedAt" | "paidRequestedAt" | "paidAt"> | null,
+  deal: { status: string; paidStatus: string },
+  proposalState: ProposalState,
+  nowMs: number,
+  opts: { ignoreWindow?: boolean } = {}
+): FunnelEdge | null {
+  if (!row) return null;
+  const owed = (requestedAt: string | null, deliveredAt: string | null) => {
+    if (!requestedAt || deliveredAt) return false;
+    const at = Date.parse(requestedAt);
+    return Number.isFinite(at) && (opts.ignoreWindow || nowMs - at <= FUNNEL_EDGE_RETRY_MS);
+  };
+  if (deal.paidStatus === "paid") return owed(row.paidRequestedAt, row.paidAt) ? "paid" : null;
+  const inQueue = deal.status === "closed" || deal.status === "pending_signature";
+  if (inQueue && proposalState !== "signed" && owed(row.showedRequestedAt, row.showedAt)) return "showed";
+  return null;
 }

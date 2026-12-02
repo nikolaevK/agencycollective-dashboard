@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // In-memory deals + contracts; every GHL side effect is recorded in `calls`
 // (in order) so the tests can assert WHAT is written and in WHICH order.
 type Contract = { status: string; signingUrl: string | null; sentAt: string | null; signedAt?: string | null };
-type Deal = { id: string; clientEmail: string | null; clientName: string; dealValue: number; paidStatus: string; googleEventId: string | null };
+type Deal = { id: string; clientEmail: string | null; clientName: string; dealValue: number; paidStatus: string; googleEventId: string | null; status: string; closerId: string };
 
 const store = {
   deals: new Map<string, Deal>(),
@@ -37,13 +37,53 @@ vi.mock("@/lib/ghl/customFields", () => ({
   },
 }));
 vi.mock("@/lib/ghlCrmSync", () => ({
-  resolveDealGhlContact: async (id: { dealId: string }) => {
+  resolveDealGhlContact: async (id: { dealId: string }, diag?: { lookupFailed?: boolean }) => {
     calls.push(["resolve", id.dealId]);
+    if (lookupFails) {
+      if (diag) diag.lookupFailed = true;
+      return null;
+    }
     return id.dealId in targetByDeal ? targetByDeal[id.dealId] : target;
   },
-  applyTags: async (_t: unknown, add: string[], remove: string[]) => calls.push(["tags", { add, remove }]),
-  syncTargetActiveClient: async () => calls.push(["activeClient", null]),
+  applyTags: async (_t: unknown, add: string[], remove: string[]) => {
+    calls.push(["tags", { add, remove }]);
+    return !failTags;
+  },
+  syncTargetActiveClient: async () => { calls.push(["activeClient", null]); return true; },
   syncTargetWon: async (_t: unknown, lead: unknown) => calls.push(["won", lead]),
+  syncTargetShowedDidntClose: async (_t: unknown, lead: unknown) => { calls.push(["showed", lead]); return !failEdge; },
+  syncTargetPaid: async (_t: unknown, lead: unknown) => { calls.push(["paid", lead]); return !failEdge; },
+}));
+// What each sync recorded (lib/dealGhlSyncState.ts), plus the funnel moves a
+// deal still owes — kept in memory, like the table would.
+type SyncRow = { state: string | null; detail: string | null; showedRequestedAt: string | null; showedAt: string | null; paidRequestedAt: string | null; paidAt: string | null };
+let syncRows: Record<string, SyncRow> = {};
+let failEdge = false;
+let failTags = false;
+let lookupFails = false;
+const rowFor = (id: string): SyncRow =>
+  (syncRows[id] ??= { state: null, detail: null, showedRequestedAt: null, showedAt: null, paidRequestedAt: null, paidAt: null });
+vi.mock("@/lib/dealGhlSyncState", () => ({
+  getDealGhlSync: async (id: string) => syncRows[id] ?? null,
+  requestFunnelEdge: async (id: string, edge: "showed" | "paid") => {
+    const row = rowFor(id);
+    if (edge === "showed" && !row.showedAt) row.showedRequestedAt = new Date().toISOString();
+    if (edge === "paid" && !row.paidAt) row.paidRequestedAt = new Date().toISOString();
+  },
+  markFunnelEdgeDelivered: async (id: string, edge: "showed" | "paid") => {
+    rowFor(id)[edge === "showed" ? "showedAt" : "paidAt"] = new Date().toISOString();
+  },
+  recordDealGhlSync: async (id: string, outcome: { state: string; detail?: string | null }) => {
+    Object.assign(rowFor(id), { state: outcome.state, detail: outcome.detail ?? null });
+  },
+  clearDealGhlSyncOutcome: async (id: string) => {
+    Object.assign(rowFor(id), { state: null, detail: null });
+  },
+}));
+let invoiceBrief: { invoiceNumber: string; dueDate: string | null } | null = null;
+vi.mock("@/lib/dealInvoices", () => ({ findDealInvoiceBrief: async () => invoiceBrief }));
+vi.mock("@/lib/closers", () => ({
+  findCloser: async (id: string) => (id === "house" ? { displayName: "House", isSystem: true } : { displayName: "Dana Closer", isSystem: false }),
 }));
 vi.mock("@/lib/deals", () => ({ findDeal: async (id: string) => store.deals.get(id) ?? null }));
 vi.mock("@/lib/dealContracts", () => ({
@@ -79,7 +119,7 @@ const LINK_A = "https://docuseal.com/s/aaa";
 const LINK_B = "https://docuseal.com/s/bbb";
 
 function addDeal(id: string, over: Partial<Deal> = {}, contracts: Contract[] = []) {
-  store.deals.set(id, { id, clientEmail: "lead@x.com", clientName: "Lead", dealValue: 1_100_000, paidStatus: "unpaid", googleEventId: null, ...over });
+  store.deals.set(id, { id, clientEmail: "lead@x.com", clientName: "Lead", dealValue: 1_100_000, paidStatus: "unpaid", googleEventId: null, status: "closed", closerId: "c-1", ...over });
   store.contracts.set(id, contracts);
 }
 const kinds = () => calls.map(([k]) => k);
@@ -94,6 +134,11 @@ beforeEach(() => {
   onFieldWrite = null;
   target = { contactId: "c1", subAccountId: "peptide", via: "event" };
   targetByDeal = {};
+  syncRows = {};
+  failEdge = false;
+  failTags = false;
+  lookupFails = false;
+  invoiceBrief = null;
 });
 const resolvedDeals = () => calls.filter(([k]) => k === "resolve").map(([, v]) => v);
 
@@ -288,5 +333,159 @@ describe("deal deletion", () => {
     scheduleDeletedDealGhlSync(snap);
     await flush();
     expect(calls).toEqual([]);
+  });
+});
+
+describe("sync outcome + funnel moves", () => {
+  const sent: Contract = { status: "sent", signingUrl: LINK_A, sentAt: "2026-11-25T18:00:00.000Z" };
+
+  it("records what happened: synced, lead not in GHL, or which part failed", async () => {
+    addDeal("d1", {}, [sent]);
+    expect(await syncDealToGhl("d1")).toEqual({ state: "synced" });
+    expect(syncRows.d1.state).toBe("synced");
+
+    failTags = true;
+    const failed = await syncDealToGhl("d1");
+    expect(failed.state).toBe("failed");
+    expect(syncRows.d1).toMatchObject({ state: "failed", detail: "tags not updated" });
+
+    target = null;
+    expect((await syncDealToGhl("d1")).state).toBe("not_in_ghl");
+    expect(syncRows.d1.state).toBe("not_in_ghl");
+  });
+
+  it("a deal with nothing to mirror records nothing", async () => {
+    addDeal("d1", {}, []);
+    expect(await syncDealToGhl("d1")).toEqual({ state: "skipped" });
+    expect(syncRows.d1).toBeUndefined();
+  });
+
+  it("a deal closing moves the lead to Showed didn't close — once", async () => {
+    addDeal("d1", {}, []);
+    await syncDealToGhl("d1", { edge: "showed" });
+    expect(kinds()).toEqual(["resolve", "showed"]);
+    expect(calls[1][1]).toEqual({ leadName: "Lead", dealValueCents: 1_100_000 });
+    expect(syncRows.d1).toMatchObject({ state: "synced" });
+    expect(syncRows.d1.showedAt).toBeTruthy();
+
+    // Later runs (a proposal send, a re-save as closed) never repeat it: a
+    // person may have moved the lead since.
+    calls = [];
+    await syncDealToGhl("d1", { edge: "showed" });
+    expect(calls).toEqual([]);
+  });
+
+  it("a funnel move GHL didn't take is recorded as failed and retried by the next sync", async () => {
+    addDeal("d1", {}, []);
+    failEdge = true;
+    expect(await syncDealToGhl("d1", { edge: "showed" })).toEqual({ state: "failed", detail: "not moved to Showed didn't close" });
+    expect(syncRows.d1.showedAt).toBeNull();
+
+    // The proposal goes out later — no `edge` passed, the owed move rides along.
+    failEdge = false;
+    calls = [];
+    store.contracts.set("d1", [sent]);
+    expect(await syncDealToGhl("d1")).toEqual({ state: "synced" });
+    expect(kinds()).toEqual(["resolve", "showed", "fields", "tags"]);
+    expect(syncRows.d1.showedAt).toBeTruthy();
+  });
+
+  it("an owed move is dropped once it is stale, signed or superseded by paid", async () => {
+    addDeal("old", {}, []);
+    syncRows.old = { state: null, detail: null, showedRequestedAt: "2026-01-01T00:00:00.000Z", showedAt: null, paidRequestedAt: null, paidAt: null };
+    expect(await syncDealToGhl("old")).toEqual({ state: "skipped" });
+
+    addDeal("signed", {}, [{ status: "signed", signingUrl: LINK_A, sentAt: "2026-11-25T18:00:00.000Z" }]);
+    await syncDealToGhl("signed", { edge: "showed" });
+    expect(kinds()).not.toContain("showed");
+
+    calls = [];
+    addDeal("paid", { paidStatus: "paid" }, []);
+    await syncDealToGhl("paid", { edge: "paid" });
+    expect(kinds()).toContain("paid");
+    expect(kinds()).not.toContain("showed");
+    expect(syncRows.paid.paidAt).toBeTruthy();
+  });
+
+  it("the run that makes the paid move doesn't touch the opportunity a second time", async () => {
+    // GHL's search can lag its own writes: the heal right after the move would
+    // not find the opportunity it just created and create another.
+    addDeal("paid", { paidStatus: "paid" }, [sent]);
+    await syncDealToGhl("paid", { edge: "paid" });
+    expect(kinds().filter((k) => k === "paid")).toHaveLength(1);
+    expect(kinds()).not.toContain("activeClient");
+
+    // Later runs heal as before (only an OPEN opportunity is ever changed).
+    calls = [];
+    await syncDealToGhl("paid");
+    expect(kinds()).toContain("activeClient");
+    expect(kinds()).not.toContain("paid");
+  });
+
+  it("a person's retry delivers a move that aged out of the automatic window", async () => {
+    addDeal("old", {}, []);
+    syncRows.old = { state: "failed", detail: "not moved to Showed didn't close", showedRequestedAt: "2026-01-01T00:00:00.000Z", showedAt: null, paidRequestedAt: null, paidAt: null };
+    expect(await syncDealToGhl("old")).toEqual({ state: "skipped" });
+    expect(syncRows.old.state).toBe("failed"); // automatic runs leave it flagged
+
+    expect(await syncDealToGhl("old", { manual: true })).toEqual({ state: "synced" });
+    expect(kinds()).toEqual(["resolve", "showed"]);
+    expect(syncRows.old).toMatchObject({ state: "synced" });
+    expect(syncRows.old.showedAt).toBeTruthy();
+  });
+
+  it("a person's retry with nothing left to sync drops the recorded failure", async () => {
+    addDeal("d1", {}, []);
+    syncRows.d1 = { state: "failed", detail: "The sync hit an unexpected error", showedRequestedAt: null, showedAt: null, paidRequestedAt: null, paidAt: null };
+    expect(await syncDealToGhl("d1")).toEqual({ state: "skipped" });
+    expect(syncRows.d1.state).toBe("failed");
+
+    expect(await syncDealToGhl("d1", { manual: true })).toEqual({ state: "skipped" });
+    expect(calls).toEqual([]);
+    expect(syncRows.d1).toMatchObject({ state: null, detail: null });
+  });
+
+  it("GHL failing to answer the lead lookup is a failure, not \"lead not in GHL\"", async () => {
+    addDeal("d1", {}, [sent]);
+    lookupFails = true;
+    const result = await syncDealToGhl("d1");
+    expect(result.state).toBe("failed");
+    expect(syncRows.d1).toMatchObject({ state: "failed", detail: "GHL couldn't be searched for this lead" });
+  });
+
+  it("writes the closer and the primary invoice when GHL has those fields", async () => {
+    ghlFields = [...SETUP_FIELDS, "Proposal Closer", "Invoice Number", "Invoice Due Date"];
+    invoiceBrief = { invoiceNumber: "INV-20261125-001", dueDate: "2026-12-05" };
+    addDeal("d1", {}, [sent]);
+    expect(await syncDealToGhl("d1")).toEqual({ state: "synced" });
+    expect(calls.find(([k]) => k === "fields")?.[1]).toMatchObject({
+      "Proposal Closer": "Dana Closer",
+      "Invoice Number": "INV-20261125-001",
+      "Invoice Due Date": "2026-12-05",
+    });
+  });
+
+  it("a sub-account without the optional fields still syncs clean; the House closer is never written", async () => {
+    invoiceBrief = { invoiceNumber: "INV-1", dueDate: "not a date" };
+    addDeal("d1", { closerId: "house" }, [sent]);
+    expect(await syncDealToGhl("d1")).toEqual({ state: "synced" });
+    const written = calls.find(([k]) => k === "fields")?.[1] as Record<string, unknown>;
+    expect(written).not.toHaveProperty("Proposal Closer");
+    expect(written).not.toHaveProperty("Invoice Number");
+
+    ghlFields = [...SETUP_FIELDS, "Proposal Closer", "Invoice Due Date"];
+    calls = [];
+    await syncDealToGhl("d1");
+    const again = calls.find(([k]) => k === "fields")?.[1] as Record<string, unknown>;
+    expect(again).not.toHaveProperty("Proposal Closer");
+    expect(again).not.toHaveProperty("Invoice Due Date");
+  });
+
+  it("a missing core proposal field is reported, not swallowed", async () => {
+    ghlFields = SETUP_FIELDS.filter((f) => f !== "Proposal Status");
+    addDeal("d1", {}, [sent]);
+    const result = await syncDealToGhl("d1");
+    expect(result.state).toBe("failed");
+    expect(result.detail).toContain("Proposal Status");
   });
 });

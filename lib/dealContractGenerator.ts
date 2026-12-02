@@ -43,7 +43,12 @@ export async function generateContractFromDeal(
   clientEmail: string,
   templateRecord: ContractTemplateRecord,
   docusealTemplateIdOverride?: number | null,
-  prefetchedTemplate?: DocuSealTemplate
+  prefetchedTemplate?: DocuSealTemplate,
+  /** Our contract row id, stored on the DocuSeal submitter (`external_id`).
+   *  DocuSeal echoes it in every webhook, so an event for a submission our row
+   *  no longer points at (a resend whose predecessor couldn't be archived)
+   *  can still be traced to its contract. */
+  externalId?: string
 ): Promise<{ submissionId: number; submitterId: number; signingUrl: string }> {
   const services = parseServiceCategory(deal.serviceCategory);
   const dealValueDollars = (deal.dealValue / 100).toFixed(2);
@@ -105,6 +110,7 @@ export async function generateContractFromDeal(
         {
           email: clientEmail,
           role: clientRole,
+          ...(externalId ? { external_id: externalId } : {}),
           ...(fields.length > 0 ? { fields } : {}),
         },
       ],

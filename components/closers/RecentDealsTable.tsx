@@ -9,7 +9,7 @@ import { FileText, MoreHorizontal, Pencil, Trash2, Link2, CalendarDays, StickyNo
 import { cn } from "@/lib/utils";
 import { useEscapeKey } from "@/hooks/useEscapeKey";
 import { useToast } from "@/components/providers/ToastProvider";
-import { Badge, BadgeDot, badgeButtonClass, badgeToneHover, badgeVariants } from "@/components/ui/badge";
+import { Badge, BadgeDot, badgeButtonClass, badgeToneHover, badgeVariants, type BadgeTone } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { TOUCH_TARGET } from "@/components/ui/touch";
@@ -59,6 +59,10 @@ interface DealWithInvoice extends DealPublic {
   originalCloserName?: string | null;
   /** Deal-prep agent state (admin queue only; null once the invoice is sent). */
   agentPrep?: DealAgentPrepBadgeData | null;
+  /** What the deal still needs from an admin (admin queue only). */
+  attention?: string[];
+  /** What the last GHL sync did for this deal's lead (admin queue only). */
+  ghlSync?: { state: string | null; detail: string | null; subAccountId: string | null } | null;
 }
 
 interface RecentDealsTableProps {
@@ -68,6 +72,49 @@ interface RecentDealsTableProps {
   title?: string;
 }
 
+
+/**
+ * What the status badges don't say on their own: a proposal that can't go out
+ * yet, a contract left behind, and whether the lead's GHL contact followed.
+ * Problems only — a deal with nothing to flag renders nothing. Each opens the
+ * invoice drawer, where it's fixed.
+ */
+function DealFlags({ deal, onOpen }: { deal: DealWithInvoice; onOpen: () => void }) {
+  const flags: { key: string; label: string; tone: BadgeTone; title: string }[] = [];
+  if (deal.attention?.includes("no_email")) {
+    flags.push({ key: "email", label: "No email", tone: "warning", title: "No client email yet — add it in the invoice drawer before sending" });
+  }
+  if (deal.attention?.includes("contract_unsent")) {
+    flags.push({ key: "contract", label: "Contract not sent", tone: "danger", title: "The invoice went out but a contract didn't — open the deal to send it" });
+  }
+  // A lead that simply isn't in GHL (a referral, say) is not a to-do — that
+  // state shows in the drawer's GHL panel only.
+  if (deal.ghlSync?.state === "failed") {
+    flags.push({ key: "ghl", label: "GHL sync failed", tone: "danger", title: deal.ghlSync.detail || "The last GHL update for this lead failed — open the deal to retry" });
+  }
+  if (flags.length === 0) return null;
+  return (
+    <>
+      {flags.map((f) => (
+        <button
+          key={f.key}
+          type="button"
+          onClick={onOpen}
+          title={f.title}
+          className={cn(
+            badgeVariants({ variant: "outline", tone: f.tone }),
+            "cursor-pointer gap-1.5 font-medium",
+            badgeToneHover[f.tone],
+            badgeButtonClass
+          )}
+        >
+          <BadgeDot tone={f.tone} />
+          {f.label}
+        </button>
+      ))}
+    </>
+  );
+}
 
 function PaidStatusBadge({ deal, adminMode }: { deal: DealWithInvoice; adminMode: boolean }) {
   const queryClient = useQueryClient();
@@ -439,6 +486,7 @@ export function RecentDealsTable({ deals, adminMode = true, closerId, title = "R
                             </span>
                           )}
                           <PaidStatusBadge deal={deal} adminMode={adminMode} />
+                          {adminMode && <DealFlags deal={deal} onOpen={() => setInvoiceSnap(deal)} />}
                         </div>
                       </TableCell>
                       <TableCell className="text-muted-foreground">
@@ -564,6 +612,7 @@ export function RecentDealsTable({ deals, adminMode = true, closerId, title = "R
                         </span>
                       )}
                       <PaidStatusBadge deal={deal} adminMode={adminMode} />
+                      {adminMode && <DealFlags deal={deal} onOpen={() => setInvoiceSnap(deal)} />}
                     </div>
                   </div>
                 </div>
@@ -619,7 +668,9 @@ export function RecentDealsTable({ deals, adminMode = true, closerId, title = "R
               <h3 id="delete-deal-title" className="text-base font-medium mb-2">
                 {confirmDeleteDeal ? `Delete deal for ${confirmDeleteDeal.clientName}?` : "Delete deal?"}
               </h3>
-              <p className="text-sm text-muted-foreground mb-6">This action cannot be undone.</p>
+              <p className="text-sm text-muted-foreground mb-6">
+                Its invoices and contracts are deleted with it, and any signing link still out stops working. This cannot be undone.
+              </p>
               {deleteError && (
                 <div className="mb-4 rounded-2xl bg-destructive/10 px-4 py-3">
                   <p className="text-sm text-destructive">{deleteError}</p>

@@ -88,12 +88,26 @@ export async function findDealInvoiceMeta(id: string): Promise<DealInvoiceMeta |
   return { id: String(row.id), dealId: String(row.deal_id), invoiceNumber: String(row.invoice_number) };
 }
 
-/** Existence probe for update paths that don't need the record itself. */
-export async function dealInvoiceExists(id: string): Promise<boolean> {
+/**
+ * A deal's primary invoice number + due date, for the lead's GHL contact
+ * fields (lib/ghlDealSync.ts). The due date is pulled out of the JSON in SQL,
+ * so the ~0.5 MB invoice payload never crosses the wire.
+ */
+export async function findDealInvoiceBrief(
+  dealId: string
+): Promise<{ invoiceNumber: string; dueDate: string | null } | null> {
   await ensureMigrated();
-  const db = getDb();
-  const result = await db.execute({ sql: "SELECT id FROM deal_invoices WHERE id = ?", args: [id] });
-  return result.rows.length > 0;
+  const result = await getDb().execute({
+    sql: `SELECT invoice_number, json_extract(invoice_data, '$.details.dueDate') AS due_date
+            FROM deal_invoices WHERE deal_id = ?`,
+    args: [dealId],
+  });
+  const row = result.rows[0];
+  if (!row) return null;
+  return {
+    invoiceNumber: String(row.invoice_number),
+    dueDate: row.due_date != null ? String(row.due_date) : null,
+  };
 }
 
 export async function insertDealInvoice(record: {
@@ -189,6 +203,52 @@ export async function deleteDealInvoice(id: string): Promise<boolean> {
   const result = await db.execute({ sql: "DELETE FROM deal_invoices WHERE id = ?", args: [id] });
 
   return (result.rowsAffected ?? 0) > 0;
+}
+
+/**
+ * Remove a deal's PRIMARY (first) invoice by letting its first additional
+ * invoice take its place: number, contents, status and stored PDF move into
+ * the primary row and the additional row goes, in one write. The primary row
+ * itself stays (it anchors the deal's drawer and recipient); its send history
+ * follows the promoted invoice — additional invoices keep no count of their
+ * own, so a sent one reads "sent once" at the time it last went out, and a
+ * draft reads as never sent (not the deleted invoice's count).
+ * False when the deal has no additional invoice to promote — a deal in the
+ * queue always keeps one invoice.
+ */
+export async function replacePrimaryInvoiceWithNext(primaryId: string, dealId: string): Promise<boolean> {
+  await ensureMigrated();
+  const db = getDb();
+  const next = await db.execute({
+    sql: `SELECT id FROM deal_additional_invoices WHERE deal_id = ?
+           ORDER BY sort_order ASC, created_at ASC LIMIT 1`,
+    args: [dealId],
+  });
+  if (!next.rows[0]) return false;
+  const additionalId = String(next.rows[0].id);
+  const results = await db.batch(
+    [
+      {
+        sql: `UPDATE deal_invoices SET
+                (invoice_number, invoice_data, status, pdf_data, sent_at, sent_count) =
+                (SELECT invoice_number, invoice_data, status, pdf_data,
+                        CASE WHEN status = 'sent' THEN strftime('%Y-%m-%dT%H:%M:%fZ', updated_at) END,
+                        CASE WHEN status = 'sent' THEN 1 ELSE 0 END
+                   FROM deal_additional_invoices WHERE id = ?),
+                updated_at = datetime('now')
+              WHERE id = ? AND deal_id = ?
+                AND EXISTS (SELECT 1 FROM deal_additional_invoices WHERE id = ?)`,
+        args: [additionalId, primaryId, dealId, additionalId],
+      },
+      {
+        sql: `DELETE FROM deal_additional_invoices
+               WHERE id = ? AND EXISTS (SELECT 1 FROM deal_invoices WHERE id = ? AND deal_id = ?)`,
+        args: [additionalId, primaryId, dealId],
+      },
+    ],
+    "write"
+  );
+  return (results[0]?.rowsAffected ?? 0) > 0;
 }
 
 /** Generate next sequential invoice number for the current day (checks both tables). */

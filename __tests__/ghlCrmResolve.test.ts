@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // fallback is pinned down.
 let eventLink: { ghlContactId: string | null; subAccountId: string } | null = null;
 let relatedRows: Array<{ google_event_id: string }> = [];
+// The undo's "did this contact show on ANOTHER call?" lookup.
+let showedElsewhere = false;
 let relatedLinks: Record<string, { ghlContactId: string | null; subAccountId: string }> = {};
 let emailHits: Record<string, string | null | Error> = {};
 let contactEmails: Record<string, string> = {};
@@ -25,7 +27,15 @@ vi.mock("@/lib/ghl/subAccounts", () => ({
   SUB_ACCOUNTS: [{ id: "agency" }, { id: "peptide" }],
 }));
 vi.mock("@/lib/attendanceSync", () => ({ ensureLinkForEvent: async () => eventLink }));
-vi.mock("@/lib/ghlAppointmentLinks", () => ({ listLinksByGoogleEventIds: async () => relatedLinks }));
+// The event's stored link (for the undo) and what the showed sync remembered.
+let storedLink: { ghlContactId: string | null; subAccountId: string; funnelOppId: string | null; funnelPrevStageId: string | null } | null = null;
+let remembered: unknown[] = [];
+vi.mock("@/lib/ghlAppointmentLinks", () => ({
+  listLinksByGoogleEventIds: async () => relatedLinks,
+  findLinkByGoogleEventId: async () => storedLink,
+  rememberFunnelMove: async (...args: unknown[]) => { remembered.push(args); },
+  clearFunnelMove: async () => { remembered.push("cleared"); },
+}));
 vi.mock("@/lib/ghl/contacts", () => ({
   findContactByEmail: async (_e: string, sub: string) => {
     const hit = emailHits[sub];
@@ -51,19 +61,28 @@ vi.mock("@/lib/ghl/opportunities", () => ({
 vi.mock("@/lib/db", () => ({
   ensureMigrated: async () => {},
   getDb: () => ({
-    execute: async ({ args }: { args: unknown[] }) => {
+    execute: async ({ sql, args }: { sql: string; args: unknown[] }) => {
       sqlArgs.push(args);
+      if (sql.includes("FROM ghl_appointment_links")) return { rows: showedElsewhere ? [{ 1: 1 }] : [] };
       return { rows: relatedRows };
     },
   }),
 }));
 
-const { resolveDealGhlContact, bestEffortSyncShowedDidntClose, bestEffortSyncActiveClient, syncTargetWon, syncTargetActiveClient } =
-  await import("@/lib/ghlCrmSync");
+const {
+  resolveDealGhlContact,
+  bestEffortSyncShowedDidntClose,
+  bestEffortUndoShowed,
+  syncTargetPaid,
+  syncTargetShowedDidntClose,
+  syncTargetWon,
+  syncTargetActiveClient,
+} = await import("@/lib/ghlCrmSync");
 
 beforeEach(() => {
   eventLink = null;
   relatedRows = [];
+  showedElsewhere = false;
   relatedLinks = {};
   emailHits = {};
   contactEmails = {};
@@ -72,6 +91,8 @@ beforeEach(() => {
   sqlArgs.length = 0;
   existingOpp = null;
   ghlCalls = [];
+  storedLink = null;
+  remembered = [];
 });
 
 describe("resolveDealGhlContact", () => {
@@ -172,6 +193,8 @@ describe("resolveDealGhlContact", () => {
 
 describe("funnel opportunity writes", () => {
   const lead = { googleEventId: "e", leadName: "Lead", dealValueCents: 1_100_000 };
+  const target = { contactId: "c1", subAccountId: "peptide" as const, via: "event" as const };
+  const paidLead = { leadName: "Lead", dealValueCents: 1_100_000 };
   const opp = (over: Partial<Opp>): Opp => ({ id: "o1", status: "open", pipelineId: "p-Website Leads", pipelineStageId: "s-other", name: "Lead", monetaryValue: 0, ...over });
   beforeEach(() => {
     eventLink = { ghlContactId: "c1", subAccountId: "peptide" };
@@ -195,13 +218,12 @@ describe("funnel opportunity writes", () => {
 
   it("paid on an already-Won opportunity keeps the value it was won at (upsell)", async () => {
     existingOpp = opp({ status: "won", monetaryValue: 5_000 });
-    await bestEffortSyncActiveClient({ ...lead, dealValueCents: 200_000 });
+    await syncTargetPaid(target, { leadName: "Lead", dealValueCents: 200_000 });
     expect(ghlCalls[0][1]).toMatchObject({ pipelineStageId: "s-ac", status: "won" });
     expect((ghlCalls[0][1] as { monetaryValue?: number }).monetaryValue).toBeUndefined();
   });
 
   it("the proposal sync's Active Client heal acts only on a still-open opportunity", async () => {
-    const target = { contactId: "c1", subAccountId: "peptide" as const, via: "event" as const };
     for (const status of ["won", "lost", "abandoned"]) {
       ghlCalls = [];
       existingOpp = opp({ status });
@@ -215,19 +237,18 @@ describe("funnel opportunity writes", () => {
 
   it("paid: Active Client + Won + value, tags swapped", async () => {
     existingOpp = opp({});
-    await bestEffortSyncActiveClient(lead);
+    expect(await syncTargetPaid(target, paidLead)).toBe(true);
     expect(ghlCalls[0]).toEqual(["update", expect.objectContaining({ pipelineStageId: "s-ac", status: "won", monetaryValue: 11_000 })]);
     expect(ghlCalls).toContainEqual(["addTags", ["active_client"]]);
     expect(ghlCalls).toContainEqual(["removeTags", ["showed_didnt_close"]]);
   });
 
   it("no opportunity yet: creates one (paid → Active Client, Won)", async () => {
-    await bestEffortSyncActiveClient(lead);
+    await syncTargetPaid(target, paidLead);
     expect(ghlCalls[0]).toEqual(["create", expect.objectContaining({ pipelineStageId: "s-ac", status: "won", monetaryValue: 11_000, name: "Lead" })]);
   });
 
   it("signed: Won with value, stage kept; a Won / lost opportunity is left alone", async () => {
-    const target = { contactId: "c1", subAccountId: "peptide" as const, via: "event" as const };
     existingOpp = opp({ pipelineStageId: "s-other" });
     await syncTargetWon(target, { leadName: "Lead", dealValueCents: 1_100_000 });
     expect(ghlCalls[0]).toEqual(["update", expect.objectContaining({ pipelineStageId: "s-other", status: "won", monetaryValue: 11_000 })]);
@@ -241,7 +262,76 @@ describe("funnel opportunity writes", () => {
 
   it("a zero deal value leaves GHL's value untouched", async () => {
     existingOpp = opp({});
-    await bestEffortSyncActiveClient({ ...lead, dealValueCents: 0 });
+    await syncTargetPaid(target, { leadName: "Lead", dealValueCents: 0 });
     expect(ghlCalls[0][1]).not.toHaveProperty("monetaryValue", expect.anything());
+  });
+
+  it("reports what happened: synced, non-GHL lead, or a missing stage as failed", async () => {
+    existingOpp = opp({});
+    expect(await bestEffortSyncShowedDidntClose(lead)).toBe("synced");
+    eventLink = null;
+    expect(await bestEffortSyncShowedDidntClose(lead)).toBe("non_ghl");
+    // The deal sync's move: a pipeline / stage GHL no longer has is a failure
+    // to record and retry, not a silent no-op.
+    delete STAGES["Showed didn't close"];
+    expect(await syncTargetShowedDidntClose(target, paidLead)).toBe(false);
+    STAGES["Showed didn't close"] = "s-sdc";
+  });
+
+  it("a calendar showed mark remembers where it moved the opportunity from", async () => {
+    existingOpp = opp({ pipelineStageId: "s-booked" });
+    await bestEffortSyncShowedDidntClose(lead);
+    expect(remembered).toEqual([["e", "o1", "s-booked"]]);
+    // Already in the stage (re-marking showed): nothing new to remember.
+    remembered = [];
+    existingOpp = opp({ pipelineStageId: "s-sdc" });
+    await bestEffortSyncShowedDidntClose(lead);
+    expect(remembered).toEqual([]);
+  });
+});
+
+describe("undoing a mistaken showed mark", () => {
+  const link = { ghlContactId: "c1", subAccountId: "peptide", funnelOppId: "o1", funnelPrevStageId: "s-booked" };
+  const moved: Opp = { id: "o1", status: "open", pipelineId: "p-Website Leads", pipelineStageId: "s-sdc", name: "Lead", monetaryValue: 0 };
+
+  it("drops the tag and puts an untouched opportunity back where it came from", async () => {
+    storedLink = link;
+    existingOpp = moved;
+    await bestEffortUndoShowed({ googleEventId: "e" });
+    expect(ghlCalls).toContainEqual(["removeTags", ["showed_didnt_close"]]);
+    expect(ghlCalls).toContainEqual(["update", expect.objectContaining({ id: "o1", pipelineStageId: "s-booked", status: "open" })]);
+    expect(remembered).toContain("cleared");
+  });
+
+  it("leaves an opportunity someone moved or closed since — only the tag goes", async () => {
+    for (const o of [{ ...moved, pipelineStageId: "s-follow-up" }, { ...moved, status: "won" }, { ...moved, id: "another" }]) {
+      ghlCalls = [];
+      storedLink = link;
+      existingOpp = o;
+      await bestEffortUndoShowed({ googleEventId: "e" });
+      expect(ghlCalls).toEqual([["removeTags", ["showed_didnt_close"]]]);
+    }
+  });
+
+  it("keeps the tag when the lead showed on another call — only this event's move is undone", async () => {
+    storedLink = link;
+    existingOpp = moved;
+    showedElsewhere = true;
+    await bestEffortUndoShowed({ googleEventId: "e" });
+    expect(ghlCalls).not.toContainEqual(["removeTags", ["showed_didnt_close"]]);
+    expect(ghlCalls).toContainEqual(["update", expect.objectContaining({ id: "o1", pipelineStageId: "s-booked" })]);
+  });
+
+  it("does nothing when a deal on the event reached the queue — the lead did show", async () => {
+    storedLink = link;
+    existingOpp = moved;
+    relatedRows = [{ google_event_id: "e" }];
+    await bestEffortUndoShowed({ googleEventId: "e" });
+    expect(ghlCalls).toEqual([]);
+  });
+
+  it("an event with no GHL link is left alone", async () => {
+    await bestEffortUndoShowed({ googleEventId: "e" });
+    expect(ghlCalls).toEqual([]);
   });
 });
