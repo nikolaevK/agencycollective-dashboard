@@ -300,7 +300,7 @@ Optional: `META_API_VERSION` (v25.0), `META_CONCURRENCY_LIMIT` (5), `META_PERSIS
 - **No role-based redirects in middleware for closer/setter** — layout-level DB checks are authoritative (prevents loops on mid-session role change).
 - **libSQL FK cascade is not guaranteed to fire** — `deleteCloser` explicitly cleans appointments, `deals.setter_id`, notes, note_shares (both directions).
 - **libSQL atomic writes** via `db.batch([...], "write")` (e.g. `replaceAttendanceForEvent`, `createRebillInvoice`).
-- **GHL appointment PUT** needs `Version: 2023-02-21` + body with `calendarId`/`startTime`/`endTime`/`title`/`assignedUserId` — wrong version returns 200 but silently no-ops.
+- **GHL appointment PUT** needs `Version: 2023-02-21` + body with `calendarId`/`startTime`/`endTime`/`title`/`assignedUserId` — wrong version returns 200 but silently no-ops. GHL validates every echoed field (a host who isn't on a round-robin calendar's team → "The user id not part of calendar team."), so a 400/422 retries ONCE with `{ appointmentStatus }` alone (`updateGhlAppointmentStatus`); both calendars toast GHL's reason when a push still fails.
 - **GHL closer attribution + CRM funnel sync match by NAME** — renames in GHL/dashboard break attribution / silently disable funnel moves (logs `not found` with available names).
 - **GHL link row's `ghl_sub_account_id`** is stamped once at discovery and is the routing key for all later syncs — never re-resolved.
 - **SQL always parameterized.** Passwords stripped from API responses. Google tokens AES-256-GCM encrypted, NODE_ENV-scoped. Markdown is react-markdown safe-default (no `rehype-raw`/`dangerouslySetInnerHTML`).

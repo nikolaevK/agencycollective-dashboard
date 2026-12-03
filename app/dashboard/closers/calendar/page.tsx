@@ -14,6 +14,7 @@ import {
 } from "@/components/ghl/SubAccountFilterPills";
 import { SUB_ACCOUNTS } from "@/lib/ghl/subAccounts";
 import { useElementHeightVar } from "@/hooks/useElementHeightVar";
+import { useToast } from "@/components/providers/ToastProvider";
 import { MobileFiltersSheet } from "@/components/closer/MobileFiltersSheet";
 import { ScrollToTopButton } from "@/components/closer/ScrollToTopButton";
 import { Button } from "@/components/ui/button";
@@ -31,6 +32,7 @@ export default function AdminCalendarPage() {
   const [closerFilter, setCloserFilter] = useState("all");
   const [subFilter, setSubFilter] = useState<SubAccountFilterValue>("all");
   const queryClient = useQueryClient();
+  const { toastError } = useToast();
 
   // Sticky nav height is mirrored into --calendar-nav-h on <html> so the
   // sticky day headers below stick flush with the bottom of this nav,
@@ -176,25 +178,45 @@ export default function AdminCalendarPage() {
 
   async function handleResync(eventId: string, direction: "push" | "pull") {
     const evt = events.find((e) => e.id === eventId);
-    const res = await fetch("/api/closer/attendance/resync", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        eventId,
-        direction,
-        eventTitle: evt?.title ?? null,
-        eventStart: evt?.start ?? null,
-        eventEnd: evt?.end ?? null,
-        // Tell the server this is admin-driven so it doesn't fall back
-        // to the requester's closer cookie for attribution. Without this
-        // an admin who's also signed in as a closer silently re-attributed
-        // every pulled event to their own closer row.
-        asAdmin: true,
-      }),
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch("/api/closer/attendance/resync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          eventId,
+          direction,
+          eventTitle: evt?.title ?? null,
+          eventStart: evt?.start ?? null,
+          eventEnd: evt?.end ?? null,
+          // Tell the server this is admin-driven so it doesn't fall back
+          // to the requester's closer cookie for attribution. Without this
+          // an admin who's also signed in as a closer silently re-attributed
+          // every pulled event to their own closer row.
+          asAdmin: true,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toastError(json.error || `Couldn't ${direction} the attendance status. Try again.`);
+        return;
+      }
       queryClient.invalidateQueries({ queryKey: ["admin-attendance"] });
       queryClient.invalidateQueries({ queryKey: ["admin-team-attendance-sync"] });
+      // Same outcome messages as the closer calendar — a failed push used
+      // to leave this page silently "out of sync".
+      const outcome = json.data?.outcome;
+      if (outcome === "out_of_sync" || outcome === "ghl_unavailable") {
+        const reason = typeof json.data?.error === "string" ? json.data.error : null;
+        toastError(
+          reason
+            ? `GHL didn't accept the update: ${reason}`
+            : "GHL didn't accept the update — the two are still out of sync. Try again in a moment."
+        );
+      } else if (outcome === "needs_attribution") {
+        toastError("GHL's status couldn't be pulled: its assigned user doesn't match a closer here.");
+      }
+    } catch {
+      toastError("Couldn't reach the server. Check your connection and try again.");
     }
   }
 

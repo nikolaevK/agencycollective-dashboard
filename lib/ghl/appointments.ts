@@ -4,7 +4,7 @@
 // `./calendars.ts` — this file is for one-event-at-a-time sync paths.
 
 import cache from "@/lib/cache";
-import { ghlRequest, getGhlConfig } from "./client";
+import { ghlRequest, getGhlConfig, GhlApiError } from "./client";
 import {
   DEFAULT_SUB_ACCOUNT_ID,
   getConfiguredSubAccountIds,
@@ -104,10 +104,11 @@ export async function getGhlAppointment(
  *  snapshot as reported by the response (best-effort — we still verify by
  *  re-GET upstream because GHL's PUT response shape varies).
  *
- *  GHL v2's PUT silently no-ops when the body omits identity fields. We
- *  pre-fetch the appointment and round-trip the canonical fields with the
- *  new appointmentStatus swapped in. One extra GET per write — acceptable
- *  cost for writes that actually persist. */
+ *  We pre-fetch the appointment and round-trip the canonical fields with the
+ *  new appointmentStatus swapped in (written when the wrong Version header
+ *  made PUTs no-op; kept because it's the body every push has used). One
+ *  extra GET per write. If GHL rejects an echoed field (400/422 — e.g. the
+ *  host isn't on a round-robin calendar's team), the status alone is sent. */
 export async function updateGhlAppointmentStatus(
   ghlAppointmentId: string,
   status: GhlAppointmentStatus,
@@ -121,15 +122,31 @@ export async function updateGhlAppointmentStatus(
   if (current?.title) body.title = current.title;
   if (current?.assignedUserId) body.assignedUserId = current.assignedUserId;
 
-  const raw = await ghlRequest<unknown>(
-    `/calendars/events/appointments/${encodeURIComponent(ghlAppointmentId)}`,
-    {
-      method: "PUT",
-      body,
-      version: VERSION,
-      subAccountId,
+  const put = (payload: Record<string, unknown>) =>
+    ghlRequest<unknown>(
+      `/calendars/events/appointments/${encodeURIComponent(ghlAppointmentId)}`,
+      { method: "PUT", body: payload, version: VERSION, subAccountId }
+    );
+
+  let raw: unknown;
+  try {
+    raw = await put(body);
+  } catch (err) {
+    // GHL validates every field it is sent, including the ones we only echo
+    // back: e.g. "The user id not part of calendar team." when the host was
+    // reassigned to someone outside a round-robin calendar's team. A 400/422
+    // means nothing was written, so retry once with the status alone — GHL's
+    // documented partial update ("send only the fields to change"; a status
+    // change alone also skips the free-slot check).
+    if (!(err instanceof GhlApiError) || (err.status !== 400 && err.status !== 422) || Object.keys(body).length === 1) {
+      throw err;
     }
-  );
+    console.warn(
+      `[ghl] appointment PUT rejected (${err.status} ${err.message}) — retrying with the status only`,
+      `(sub=${subAccountId})`
+    );
+    raw = await put({ appointmentStatus: status });
+  }
 
   // Bust THIS sub-account's bulk appointments cache so the next
   // /api/calendar/attendance read sees the new status instead of a 5-min

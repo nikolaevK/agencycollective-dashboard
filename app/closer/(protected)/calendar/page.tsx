@@ -223,7 +223,12 @@ export default function CloserCalendarPage() {
       queryClient.invalidateQueries({ queryKey: ["closer-stats"] });
       const outcome = json.data?.outcome;
       if (outcome === "out_of_sync" || outcome === "ghl_unavailable") {
-        toastError("GHL didn't accept the update — the two are still out of sync. Try again in a moment.");
+        const reason = typeof json.data?.error === "string" ? json.data.error : null;
+        toastError(
+          reason
+            ? `GHL didn't accept the update: ${reason}`
+            : "GHL didn't accept the update — the two are still out of sync. Try again in a moment."
+        );
       } else if (outcome === "needs_attribution") {
         toastError("GHL's status couldn't be pulled: its assigned user doesn't match a closer here.");
       }
