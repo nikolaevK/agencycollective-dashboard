@@ -112,6 +112,14 @@ export async function findOAuthClient(clientId: string): Promise<OAuthClient | n
 
 /* ── Authorization codes (PKCE S256, single-use) ───────────────────── */
 
+/** The closer MCP's only scope (lib/closerAgentTokens.ts tokens). */
+export const CLOSER_AGENT_SCOPE = "closer_agent";
+
+/** Which token a code leads to: an admin API token (`ac_live_`, /api/mcp) or
+ *  a closer agent token (`ac_clsr_`, /api/closer-mcp). */
+export type OAuthTokenKind = "api" | "closer";
+
+/** Admin flow: the api_token minted at consent rides in the code (encrypted). */
 export async function createAuthorizationCode(input: {
   clientId: string;
   redirectUri: string;
@@ -120,6 +128,33 @@ export async function createAuthorizationCode(input: {
   /** The freshly minted plaintext token — encrypted at rest until exchange. */
   accessToken: string;
 }): Promise<string> {
+  return insertAuthorizationCode(input, input.apiTokenId, input.accessToken, "api");
+}
+
+/**
+ * Closer flow: the code carries only WHO approved (closer id) and the
+ * connection name — the closer token is minted at exchange, after PKCE
+ * passes (app/api/oauth/token). An abandoned or failed connect therefore
+ * leaves no live, unreachable token behind using up the closer's limit.
+ * Stored in the same columns: api_token_id = closer id, token_ciphertext =
+ * the encrypted name.
+ */
+export async function createCloserAuthorizationCode(input: {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  closerId: string;
+  tokenName: string;
+}): Promise<string> {
+  return insertAuthorizationCode(input, input.closerId, input.tokenName, "closer");
+}
+
+async function insertAuthorizationCode(
+  input: { clientId: string; redirectUri: string; codeChallenge: string },
+  subject: string,
+  secret: string,
+  kind: OAuthTokenKind
+): Promise<string> {
   await ensureMigrated();
   const db = getDb();
   // Opportunistic purge — abandoned/denied consents otherwise accumulate
@@ -131,23 +166,25 @@ export async function createAuthorizationCode(input: {
   const code = crypto.randomBytes(32).toString("base64url");
   await db.execute({
     sql: `INSERT INTO oauth_codes
-            (code, client_id, redirect_uri, code_challenge, token_ciphertext, api_token_id, expires_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            (code, client_id, redirect_uri, code_challenge, token_ciphertext, api_token_id, expires_at, token_kind)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       code,
       input.clientId,
       input.redirectUri,
       input.codeChallenge,
-      encrypt(input.accessToken),
-      input.apiTokenId,
+      encrypt(secret),
+      subject,
       new Date(Date.now() + CODE_TTL_MS).toISOString(),
+      kind,
     ],
   });
   return code;
 }
 
 export type RedeemResult =
-  | { ok: true; accessToken: string; apiTokenId: string }
+  | { ok: true; tokenKind: "api"; accessToken: string; apiTokenId: string }
+  | { ok: true; tokenKind: "closer"; closerId: string; tokenName: string }
   | { ok: false; error: "invalid_grant" };
 
 /**
@@ -194,8 +231,17 @@ export async function redeemAuthorizationCode(input: {
   }
 
   try {
+    if (row.token_kind === "closer") {
+      return {
+        ok: true,
+        tokenKind: "closer",
+        closerId: String(row.api_token_id),
+        tokenName: decrypt(String(row.token_ciphertext)),
+      };
+    }
     return {
       ok: true,
+      tokenKind: "api",
       accessToken: decrypt(String(row.token_ciphertext)),
       apiTokenId: String(row.api_token_id),
     };
@@ -224,6 +270,6 @@ export function authServerMetadata(origin: string): Record<string, unknown> {
     grant_types_supported: ["authorization_code"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: supportedScopes(),
+    scopes_supported: [...supportedScopes(), CLOSER_AGENT_SCOPE],
   };
 }

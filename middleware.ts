@@ -276,6 +276,11 @@ export async function middleware(request: NextRequest) {
         adminValid = adminToken && secret ? await verifyToken(adminToken, secret) : false;
       }
       if (!adminValid) {
+        // Fathom connect + its OAuth return are browser navigations, not
+        // fetches: send an expired session to the login page, not raw JSON.
+        if (pathname === "/api/closer/fathom/connect" || pathname === "/api/closer/fathom/callback") {
+          return NextResponse.redirect(new URL("/?portal=closer", request.url));
+        }
         return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
       }
     }

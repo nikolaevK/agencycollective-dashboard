@@ -291,6 +291,16 @@ export async function deleteCloser(id: string): Promise<boolean> {
   } catch (err) {
     console.error("[deleteCloser] deal_drafts setter cleanup failed (non-fatal):", err);
   }
+  // Their agent's access (closer MCP tokens) and Fathom tokens go with them.
+  await db
+    .batch(
+      [
+        { sql: "DELETE FROM closer_agent_tokens WHERE closer_id = ?", args: [id] },
+        { sql: "DELETE FROM closer_fathom_connections WHERE closer_id = ?", args: [id] },
+      ],
+      "write"
+    )
+    .catch((err) => console.error("[deleteCloser] agent/Fathom cleanup failed (non-fatal):", err));
   const result = await db.execute({
     sql: "DELETE FROM closers WHERE id = ?",
     args: [id],

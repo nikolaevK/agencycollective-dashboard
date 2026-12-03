@@ -6,6 +6,7 @@ import { ok, okList, fail, corsPreflight, parsePagination, readJsonBody } from "
 import { allowedResourceIds, tokenHasResource } from "@/lib/apiScopes";
 import {
   createDealDraft,
+  DealDraftEventConflictError,
   listDealDrafts,
   countDealDrafts,
   DEAL_DRAFT_REVIEW_STATUSES,
@@ -105,6 +106,7 @@ export async function POST(request: Request) {
 
     return ok(draft, undefined, { status: 201 });
   } catch (err) {
+    if (err instanceof DealDraftEventConflictError) return fail("conflict", err.message, 409);
     console.error("POST /api/v1/closer/deal-drafts error:", err);
     return fail("internal_error", "Internal server error", 500);
   }

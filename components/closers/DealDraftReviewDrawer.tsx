@@ -15,8 +15,11 @@ import { calculateTotals } from "@/lib/invoice/validation";
 import { invoiceToSpec } from "@/lib/invoice/invoiceSpec";
 import { DEFAULT_MAX_CC, isValidEmail } from "@/lib/invoice/email";
 import { parseServiceCategory } from "@/lib/serviceCategory";
+import { dealValueRequired } from "@/lib/dealDraftFields";
+import { TOUCH_TARGET } from "@/components/ui/touch";
 import type { DealDraft } from "@/lib/dealDrafts";
-import type { DealRecord } from "@/lib/deals";
+import { EVIDENCE_FIELD_LABEL, EVIDENCE_SOURCE_LABEL } from "@/components/closer/agent/shared";
+import type { DealRecord, DealStatus } from "@/lib/deals";
 import type { DiscountDetails, InvoiceData, InvoiceItem } from "@/types/invoice";
 import { cn } from "@/lib/utils";
 import { StatusBadge } from "@/components/ui/badge";
@@ -272,7 +275,11 @@ export function DealDraftReviewDrawer({ draftId, onClose, onApproved }: Props) {
   function validate(): string | null {
     if (!form) return "Still loading";
     if (!form.clientName.trim()) return "Client name is required";
-    if (form.status !== "not_closed" && valueCents <= 0) return "Deal value must be greater than 0";
+    // Same rule the server applies: a closer's own agent draft follows the
+    // closer portal (only closed / pending_signature need a value).
+    const valueRequired =
+      draft?.source === "closer_agent" ? dealValueRequired(form.status as DealStatus) : form.status !== "not_closed";
+    if (valueRequired && valueCents <= 0) return "Deal value must be greater than 0";
     if (form.clientEmail.trim() && !isValidEmail(form.clientEmail)) return "Client email is not valid";
     if (invoiceTouched && invoice && invoice.details.items.some((it) => !it.name.trim())) {
       return "Every invoice line needs a name";
@@ -527,6 +534,28 @@ export function DealDraftReviewDrawer({ draftId, onClose, onApproved }: Props) {
               <p className="mt-1 text-xs text-muted-foreground">
                 Nothing exists yet. Approving creates the deal (and, for a closed deal, its invoice + contract to review and send). It emails nobody.
               </p>
+            )}
+            {draft.evidence.length > 0 && (
+              <details className="mt-2 text-xs">
+                <summary
+                  className={cn(
+                    TOUCH_TARGET,
+                    "cursor-pointer py-1 font-medium [@media(pointer:coarse)]:after:-inset-x-1 [@media(pointer:coarse)]:after:-inset-y-1.5"
+                  )}
+                >
+                  Sources the agent cited ({draft.evidence.length})
+                </summary>
+                <ul className="mt-1 space-y-1.5">
+                  {draft.evidence.map((e, i) => (
+                    <li key={i} className="[overflow-wrap:anywhere]">
+                      <span className="font-medium">{EVIDENCE_FIELD_LABEL[e.field]}</span>
+                      {" · "}
+                      {EVIDENCE_SOURCE_LABEL[e.source]}
+                      {e.at ? ` ${e.at}` : ""}: <span className="text-muted-foreground">{e.detail}</span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
             )}
           </div>
 

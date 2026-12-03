@@ -4,6 +4,7 @@ import { getDb, ensureMigrated } from "./db";
 import type { DealDraftFields } from "./dealDraftFields";
 import type { InvoiceSpec } from "./invoice/invoiceSpec";
 import type { DraftSource } from "./invoiceDrafts";
+import { readStoredEvidence, type DraftEvidence } from "./dealDraftEvidence";
 
 /**
  * Deal drafts — a proposed deal awaiting a person's approval (typically
@@ -18,6 +19,20 @@ import type { DraftSource } from "./invoiceDrafts";
  *   rejected — a person declined it, with an optional note (terminal)
  */
 export type DealDraftStatus = "pending" | "approved" | "rejected";
+/** Who prepared it: the admin API / a dashboard save, or a closer's own agent
+ *  (closer MCP, lib/closerAgent) — reviewable by that closer OR an admin. */
+export type DealDraftSource = DraftSource | "closer_agent";
+
+/** The calendar event a draft links to, as the agent saw it — approval passes
+ *  title/start/end on so GHL can find the appointment (like "Link as Deal").
+ *  `eventId` says WHICH event: approval ignores a snapshot of another event
+ *  (the draft was moved since), never syncing the wrong call. */
+export interface DraftEventSnapshot {
+  eventId: string;
+  title: string | null;
+  start: string | null;
+  end: string | null;
+}
 export const DEAL_DRAFT_REVIEW_STATUSES: DealDraftStatus[] = ["pending", "approved", "rejected"];
 
 export interface DealDraft {
@@ -27,7 +42,11 @@ export interface DealDraft {
   invoice: InvoiceSpec | null;
   note: string | null;
   status: DealDraftStatus;
-  source: DraftSource;
+  source: DealDraftSource;
+  /** Fathom recording the agent drew from (closer agent drafts). */
+  fathomRecordingId: string | null;
+  evidence: DraftEvidence[];
+  eventSnapshot: DraftEventSnapshot | null;
   createdBy: string | null;
   createdByName: string | null;
   reviewedBy: string | null;
@@ -68,7 +87,10 @@ function rowToDraft(r: Row): DealDraft {
     invoice: parseJson<InvoiceSpec | null>(r.invoice_spec, null),
     note: str(r.note),
     status: String(r.status) as DealDraftStatus,
-    source: r.source === "dashboard" ? "dashboard" : "api",
+    source: r.source === "dashboard" || r.source === "closer_agent" ? r.source : "api",
+    fathomRecordingId: str(r.fathom_recording_id),
+    evidence: readStoredEvidence(r.evidence),
+    eventSnapshot: parseJson<DraftEventSnapshot | null>(r.event_snapshot, null),
     createdBy: str(r.created_by),
     createdByName: str(r.created_by_name),
     reviewedBy: str(r.reviewed_by),
@@ -85,35 +107,85 @@ export interface CreateDealDraftInput {
   fields: DealDraftFields;
   invoice: InvoiceSpec | null;
   note: string | null;
-  source: DraftSource;
+  source: DealDraftSource;
   createdBy: string | null;
   createdByName: string | null;
+  fathomRecordingId?: string | null;
+  evidence?: DraftEvidence[];
+  eventSnapshot?: DraftEventSnapshot | null;
+}
+
+/**
+ * The closer's agent already has a PENDING draft for this calendar event
+ * (unique index idx_deal_drafts_pending_event) — revise that one instead.
+ * Only closer-agent drafts carry the `google_event_id` column (eventColumn),
+ * so admin/API drafts keep their old behavior and never collide with it.
+ */
+export class DealDraftEventConflictError extends Error {
+  constructor(public existingDraftId: string | null) {
+    super(
+      existingDraftId
+        ? `A pending draft for this calendar event already exists (${existingDraftId}) — update it instead.`
+        : "A pending draft for this calendar event already exists — update it instead."
+    );
+  }
+}
+
+function isUniqueViolation(err: unknown): boolean {
+  return /UNIQUE constraint failed/i.test(err instanceof Error ? err.message : String(err));
+}
+
+/** The indexed event column: closer-agent drafts only (see the error above). */
+function eventColumn(source: DealDraftSource, googleEventId: string | null): string | null {
+  return source === "closer_agent" ? googleEventId : null;
+}
+
+async function pendingDraftIdForEvent(closerId: string, googleEventId: string): Promise<string | null> {
+  const res = await getDb().execute({
+    sql: `SELECT id FROM deal_drafts
+          WHERE closer_id = ? AND google_event_id = ? AND status = 'pending' AND source = 'closer_agent' LIMIT 1`,
+    args: [closerId, googleEventId],
+  });
+  return res.rows[0] ? String(res.rows[0].id) : null;
 }
 
 export async function createDealDraft(input: CreateDealDraftInput): Promise<DealDraft> {
   await ensureMigrated();
   const id = randomUUID();
   const now = new Date().toISOString();
-  await getDb().execute({
-    sql: `INSERT INTO deal_drafts (
-            id, closer_id, client_name, deal_value, fields, invoice_spec, note,
-            status, source, created_by, created_by_name, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
-    args: [
-      id,
-      input.fields.closerId,
-      input.fields.clientName,
-      input.fields.dealValue,
-      JSON.stringify(input.fields),
-      input.invoice ? JSON.stringify(input.invoice) : null,
-      input.note,
-      input.source,
-      input.createdBy,
-      input.createdByName,
-      now,
-      now,
-    ],
-  });
+  try {
+    await getDb().execute({
+      sql: `INSERT INTO deal_drafts (
+              id, closer_id, client_name, deal_value, fields, invoice_spec, note,
+              status, source, created_by, created_by_name, created_at, updated_at,
+              google_event_id, fathom_recording_id, evidence, event_snapshot
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        id,
+        input.fields.closerId,
+        input.fields.clientName,
+        input.fields.dealValue,
+        JSON.stringify(input.fields),
+        input.invoice ? JSON.stringify(input.invoice) : null,
+        input.note,
+        input.source,
+        input.createdBy,
+        input.createdByName,
+        now,
+        now,
+        eventColumn(input.source, input.fields.googleEventId),
+        input.fathomRecordingId ?? null,
+        input.evidence && input.evidence.length > 0 ? JSON.stringify(input.evidence) : null,
+        input.eventSnapshot ? JSON.stringify(input.eventSnapshot) : null,
+      ],
+    });
+  } catch (err) {
+    const eventId = eventColumn(input.source, input.fields.googleEventId);
+    if (isUniqueViolation(err) && eventId) {
+      throw new DealDraftEventConflictError(await pendingDraftIdForEvent(input.fields.closerId, eventId).catch(() => null));
+    }
+    throw err;
+  }
   return (await getDealDraft(id))!;
 }
 
@@ -129,6 +201,7 @@ export interface ListDealDraftsFilter {
   /** Only drafts credited to one of these closers (API resource scoping) —
    *  applied in SQL so pagination and totals count only visible drafts. */
   closerIds?: string[];
+  source?: DealDraftSource;
 }
 
 function dealDraftWhere(filter: ListDealDraftsFilter): { sql: string; args: string[] } {
@@ -136,6 +209,7 @@ function dealDraftWhere(filter: ListDealDraftsFilter): { sql: string; args: stri
   const args: string[] = [];
   if (filter.status) { where.push("status = ?"); args.push(filter.status); }
   if (filter.closerId) { where.push("closer_id = ?"); args.push(filter.closerId); }
+  if (filter.source) { where.push("source = ?"); args.push(filter.source); }
   if (filter.closerIds) {
     where.push(filter.closerIds.length ? `closer_id IN (${filter.closerIds.map(() => "?").join(",")})` : "0");
     args.push(...filter.closerIds);
@@ -168,15 +242,47 @@ export async function countDealDrafts(filter: ListDealDraftsFilter = {}): Promis
  */
 export async function updateDealDraft(
   id: string,
-  patch: { fields?: DealDraftFields; invoice?: InvoiceSpec | null; note?: string | null },
+  patch: {
+    fields?: DealDraftFields;
+    invoice?: InvoiceSpec | null;
+    note?: string | null;
+    fathomRecordingId?: string | null;
+    evidence?: DraftEvidence[];
+    eventSnapshot?: DraftEventSnapshot | null;
+  },
   expectedUpdatedAt?: string
 ): Promise<DealDraft | null> {
   await ensureMigrated();
   const sets: string[] = [];
   const args: (string | number | null)[] = [];
   if (patch.fields) {
-    sets.push("closer_id = ?", "client_name = ?", "deal_value = ?", "fields = ?");
-    args.push(patch.fields.closerId, patch.fields.clientName, patch.fields.dealValue, JSON.stringify(patch.fields));
+    sets.push(
+      "closer_id = ?",
+      "client_name = ?",
+      "deal_value = ?",
+      "fields = ?",
+      // Indexed only for closer-agent drafts (eventColumn) — decided in SQL.
+      "google_event_id = CASE WHEN source = 'closer_agent' THEN ? ELSE NULL END"
+    );
+    args.push(
+      patch.fields.closerId,
+      patch.fields.clientName,
+      patch.fields.dealValue,
+      JSON.stringify(patch.fields),
+      patch.fields.googleEventId
+    );
+  }
+  if (patch.fathomRecordingId !== undefined) {
+    sets.push("fathom_recording_id = ?");
+    args.push(patch.fathomRecordingId);
+  }
+  if (patch.evidence !== undefined) {
+    sets.push("evidence = ?");
+    args.push(patch.evidence.length > 0 ? JSON.stringify(patch.evidence) : null);
+  }
+  if (patch.eventSnapshot !== undefined) {
+    sets.push("event_snapshot = ?");
+    args.push(patch.eventSnapshot ? JSON.stringify(patch.eventSnapshot) : null);
   }
   if (patch.invoice !== undefined) {
     sets.push("invoice_spec = ?");
@@ -187,12 +293,23 @@ export async function updateDealDraft(
   sets.push("updated_at = ?");
   args.push(new Date().toISOString(), id);
   if (expectedUpdatedAt) args.push(expectedUpdatedAt);
-  const res = await getDb().execute({
-    sql: `UPDATE deal_drafts SET ${sets.join(", ")} WHERE id = ? AND status = 'pending'${
-      expectedUpdatedAt ? " AND updated_at = ?" : ""
-    }`,
-    args,
-  });
+  let res;
+  try {
+    res = await getDb().execute({
+      sql: `UPDATE deal_drafts SET ${sets.join(", ")} WHERE id = ? AND status = 'pending'${
+        expectedUpdatedAt ? " AND updated_at = ?" : ""
+      }`,
+      args,
+    });
+  } catch (err) {
+    // Moved onto an event that already has another pending draft.
+    if (isUniqueViolation(err) && patch.fields?.googleEventId) {
+      throw new DealDraftEventConflictError(
+        await pendingDraftIdForEvent(patch.fields.closerId, patch.fields.googleEventId).catch(() => null)
+      );
+    }
+    throw err;
+  }
   if ((res.rowsAffected ?? 0) === 0) return null;
   return getDealDraft(id);
 }

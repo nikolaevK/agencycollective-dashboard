@@ -234,7 +234,8 @@ async function ensureCriticalColumns(db: Client): Promise<void> {
       token_ciphertext TEXT NOT NULL,
       api_token_id     TEXT NOT NULL,
       expires_at       TEXT NOT NULL,
-      created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+      token_kind       TEXT NOT NULL DEFAULT 'api'
     )`,
     // Per-client Peptide AI access (lib/peptideAi.ts). No row = the defaults:
     // enabled, default monthly budget. cap_cents NULL = the default budget.
@@ -464,12 +465,60 @@ async function ensureCriticalColumns(db: Client): Promise<void> {
       review_note      TEXT,
       deal_id          TEXT,
       created_at       TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
+      updated_at       TEXT NOT NULL DEFAULT (datetime('now')),
+      google_event_id     TEXT,
+      fathom_recording_id TEXT,
+      evidence            TEXT,
+      event_snapshot      TEXT
     )`,
     `CREATE INDEX IF NOT EXISTS idx_deal_drafts_status
      ON deal_drafts (status, created_at DESC)`,
     `CREATE INDEX IF NOT EXISTS idx_deal_drafts_closer
      ON deal_drafts (closer_id, status)`,
+    // One PENDING draft per (closer, calendar event) — an agent retry or a
+    // second run returns the existing draft instead of a duplicate (approval
+    // would refuse the second one anyway: one deal per closer + event). The
+    // column is written for new drafts only (never backfilled), so existing
+    // rows can't collide. The ALTER loop adds the column before this batch.
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_deal_drafts_pending_event
+     ON deal_drafts (closer_id, google_event_id)
+     WHERE status = 'pending' AND google_event_id IS NOT NULL`,
+    // Closer agent tokens (lib/closerAgentTokens.ts) — `ac_clsr_…` bearer
+    // tokens for the closer MCP server (/api/closer-mcp), each bound to ONE
+    // closer. Separate from api_tokens on purpose: a closer token must be
+    // structurally unable to reach the admin API (different prefix, table and
+    // endpoint). SHA-256 hash only; minted from the closer portal or by the
+    // OAuth consent flow. Verified on every MCP call, so it self-heals here.
+    `CREATE TABLE IF NOT EXISTS closer_agent_tokens (
+      id                TEXT PRIMARY KEY,
+      closer_id         TEXT NOT NULL,
+      name              TEXT NOT NULL,
+      prefix            TEXT NOT NULL UNIQUE,
+      token_hash        TEXT NOT NULL,
+      created_via       TEXT NOT NULL DEFAULT 'manual',
+      last_used_at      TEXT,
+      request_count     INTEGER NOT NULL DEFAULT 0,
+      revoked_at        TEXT,
+      created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_closer_agent_tokens_closer
+     ON closer_agent_tokens (closer_id, created_at DESC)`,
+    // A closer's Fathom connection (lib/fathom/connection.ts) — OAuth tokens
+    // AES-256-GCM encrypted. Fathom refresh tokens are single-use, so a
+    // refresh claims `refresh_lease_until` first (one refresher across all
+    // instances); `status` = connected | reauth_required.
+    `CREATE TABLE IF NOT EXISTS closer_fathom_connections (
+      closer_id            TEXT PRIMARY KEY,
+      access_token_ct      TEXT,
+      access_expires_at    INTEGER NOT NULL DEFAULT 0,
+      refresh_token_ct     TEXT NOT NULL,
+      refresh_lease_until  INTEGER NOT NULL DEFAULT 0,
+      status               TEXT NOT NULL DEFAULT 'connected',
+      last_error           TEXT,
+      connected_at         TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at           TEXT NOT NULL DEFAULT (datetime('now'))
+    )`,
     // Invoice drafts — a prepared client re-bill or ad-account invoice
     // (agent via v1/MCP, or "Save draft" in a drawer) that a human reviews and
     // sends. Sending through the normal drawer flow stamps sent_invoice_id;
@@ -959,6 +1008,17 @@ async function ensureCriticalColumns(db: Client): Promise<void> {
     // assertDealPreparable) — its later context reads must not mistake the run's
     // own edits for a person's. Table is in CRITICAL_TABLE_DDL (inline there).
     { table: "deal_agent_preps",        column: "run_started_at",      defn: "TEXT" },
+    // Closer agent MCP (lib/closerAgent/*): drafts carry their calendar event
+    // (the pending-per-event unique index), the Fathom recording they came
+    // from, per-field evidence and the event's title/start/end (so approval
+    // syncs GHL like "Link as Deal"). OAuth codes say which token table their
+    // access token belongs to ('api' | 'closer'). Both tables are in
+    // CRITICAL_TABLE_DDL (created inline with these columns on a fresh DB).
+    { table: "deal_drafts",             column: "google_event_id",     defn: "TEXT" },
+    { table: "deal_drafts",             column: "fathom_recording_id", defn: "TEXT" },
+    { table: "deal_drafts",             column: "evidence",            defn: "TEXT" },
+    { table: "deal_drafts",             column: "event_snapshot",      defn: "TEXT" },
+    { table: "oauth_codes",             column: "token_kind",          defn: "TEXT NOT NULL DEFAULT 'api'" },
   ];
   // ── Probe: every table's columns in ONE read round-trip ────────────────
   // PRAGMA table_info on a missing table returns zero rows (not an error),

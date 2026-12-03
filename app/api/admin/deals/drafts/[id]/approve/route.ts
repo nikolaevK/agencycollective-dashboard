@@ -5,7 +5,7 @@ export const maxDuration = 30;
 
 import { NextResponse } from "next/server";
 import { requireDealReviewer, staleDraft } from "@/lib/api/dealDraftActor";
-import { getDealDraft, updateDealDraft } from "@/lib/dealDrafts";
+import { getDealDraft, updateDealDraft, DealDraftEventConflictError } from "@/lib/dealDrafts";
 import { parseDealDraftFields } from "@/lib/dealDraftFields";
 import { parseInvoiceSpec } from "@/lib/invoice/invoiceSpec";
 import { approveDealDraft } from "@/lib/dealDraftApproval";
@@ -46,7 +46,10 @@ export async function POST(request: Request, { params }: Ctx) {
     if (baseUpdatedAt && baseUpdatedAt !== draft.updatedAt) return staleDraft();
     const patch: Parameters<typeof updateDealDraft>[1] = {};
     if (body.fields && typeof body.fields === "object") {
-      const parsed = parseDealDraftFields(body.fields, draft.fields);
+      // Closer-agent drafts follow the closer portal's value rule (a follow-up may have no price yet).
+      const parsed = parseDealDraftFields(body.fields, draft.fields, {
+        valueRule: draft.source === "closer_agent" ? "closer" : "draft",
+      });
       if (!parsed.ok) return NextResponse.json({ error: parsed.error }, { status: 400 });
       patch.fields = parsed.value;
     }
@@ -99,6 +102,9 @@ export async function POST(request: Request, { params }: Ctx) {
       data: { deal: result.deal, invoiceId: result.invoiceId, warnings: result.warnings },
     });
   } catch (err) {
+    if (err instanceof DealDraftEventConflictError) {
+      return NextResponse.json({ error: err.message }, { status: 409 });
+    }
     console.error("[admin/deals/drafts/:id/approve]", err);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }

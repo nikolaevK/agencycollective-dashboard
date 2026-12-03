@@ -3,8 +3,11 @@ export const runtime = "nodejs";
 
 import { NextResponse } from "next/server";
 import { checkRate } from "@/lib/rateLimit";
-import { redeemAuthorizationCode } from "@/lib/oauth";
+import { redeemAuthorizationCode, CLOSER_AGENT_SCOPE } from "@/lib/oauth";
 import { findApiToken } from "@/lib/apiTokens";
+import { findCloser } from "@/lib/closers";
+import { canUseCloserAgent, createCloserAgentToken, CloserTokenLimitError } from "@/lib/closerAgentTokens";
+import { logAuditEvent } from "@/lib/auditLog";
 import { RESOURCE_KEYS } from "@/lib/apiScopes";
 
 /**
@@ -72,6 +75,35 @@ export async function POST(request: Request) {
   const result = await redeemAuthorizationCode({ code, clientId, redirectUri, codeVerifier });
   if (!result.ok) {
     return oauthError("invalid_grant", "Code is invalid, expired, or already used");
+  }
+
+  // Closer agent tokens (closer MCP) are minted HERE, once the client proved
+  // the PKCE verifier — re-checking the closer (deactivated / turned setter
+  // since consent → refused). One fixed scope, no expiry.
+  if (result.tokenKind === "closer") {
+    const closer = await findCloser(result.closerId);
+    if (!canUseCloserAgent(closer)) {
+      return oauthError("invalid_grant", "This closer account can't connect an agent");
+    }
+    try {
+      const { record, token } = await createCloserAgentToken({ closerId: closer.id, name: result.tokenName, via: "oauth" });
+      logAuditEvent({
+        adminId: closer.id,
+        adminUsername: `closer:${closer.slug}`,
+        action: "closer_agent_token.create",
+        targetType: "closer_agent_token",
+        targetId: record.id,
+        details: JSON.stringify({ name: record.name, via: "oauth", oauthClient: clientId }),
+      }).catch(() => {});
+      return NextResponse.json(
+        { access_token: token, token_type: "Bearer", scope: CLOSER_AGENT_SCOPE },
+        { headers: { ...CORS, "Cache-Control": "no-store", Pragma: "no-cache" } }
+      );
+    } catch (err) {
+      if (err instanceof CloserTokenLimitError) return oauthError("invalid_grant", err.message);
+      console.error("[oauth/token] closer token mint failed:", err instanceof Error ? err.message : err);
+      return oauthError("server_error", "Could not issue the token", 500);
+    }
   }
 
   // Reflect the granted scopes + expiry in the standard response fields.

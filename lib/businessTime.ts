@@ -41,6 +41,36 @@ export function businessToday(now: Date = new Date()): Date {
   return new Date(`${businessTodayYmd(now)}T00:00:00Z`);
 }
 
+/** Business-timezone UTC offset (ms) at an instant — wall clock minus UTC. */
+function businessOffsetMs(atMs: number): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: BUSINESS_TIME_ZONE,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(new Date(atMs));
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value);
+  const wallAsUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+  return wallAsUtc - Math.floor(atMs / 1000) * 1000;
+}
+
+/**
+ * The instant (UTC ms) a business-timezone calendar day `yyyy-mm-dd` starts,
+ * DST-aware — so "calls on 2026-12-01" means that Pacific day, not the UTC
+ * one (which starts at 4 pm Pacific the evening before).
+ */
+export function businessDayStartMs(ymd: string): number {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const midnightUtc = Date.UTC(y, m - 1, d);
+  const first = midnightUtc - businessOffsetMs(midnightUtc);
+  // Re-read the offset AT the computed instant (differs across a DST switch).
+  return midnightUtc - businessOffsetMs(first);
+}
+
 /** True for a real calendar date in `yyyy-mm-dd` form (rejects 2026-02-31, month 13, …). */
 export function isRealYmd(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;

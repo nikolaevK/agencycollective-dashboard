@@ -56,7 +56,11 @@ interface AdminCreateOptions {
 
 interface UnifiedDealFormProps {
   mode: "create" | "edit";
-  context: "closer" | "admin" | "calendar-link";
+  /** "agent-draft": the closer reviewing their agent's deal draft — submits
+   *  it (with their edits) through /api/closer/deal-drafts/[id]/submit. */
+  context: "closer" | "admin" | "calendar-link" | "agent-draft";
+  /** agent-draft only: the draft + the version the form was seeded from. */
+  agentDraft?: { id: string; baseUpdatedAt: string };
   initialData?: {
     id?: string;
     clientName?: string;
@@ -101,6 +105,7 @@ interface UnifiedDealFormProps {
 export function UnifiedDealForm({
   mode,
   context,
+  agentDraft,
   initialData,
   calendarEvent,
   readOnlyDate,
@@ -114,6 +119,8 @@ export function UnifiedDealForm({
   // isPending clears at the first await, so the button re-enabled mid-request
   // (double submits) and the "Saving..." state never really showed.
   const [isPending, setIsPending] = useState(false);
+  // agent-draft: the draft version our OWN failed submit saved (retry from it).
+  const [agentDraftBase, setAgentDraftBase] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const { confirm, dialog } = useConfirm();
 
@@ -438,6 +445,44 @@ export function UnifiedDealForm({
         // A closed deal marks its event "showed" server-side.
         queryClient.invalidateQueries({ queryKey: ["team-attendance"] });
         onSuccess?.();
+      } else if (context === "agent-draft" && agentDraft) {
+        // The closer submits their agent's draft: the server applies these
+        // fields to the draft (unless the agent changed it since it was
+        // opened → 409) and creates the deal like "Link as Deal".
+        const res = await fetch(`/api/closer/deal-drafts/${encodeURIComponent(agentDraft.id)}/submit`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            baseUpdatedAt: agentDraftBase ?? agentDraft.baseUpdatedAt,
+            fields: {
+              clientName: clientName.trim(),
+              clientUserId,
+              clientEmail: trimmedEmail || null,
+              dealValue: Math.round((parseFloat(dealValue) || 0) * 100), // cents
+              closingDate: closingDate || null,
+              serviceCategory: selectedServices,
+              industry: industry || null,
+              status,
+              notes: notes || null,
+              paymentType,
+              brandName: brandName || null,
+              website: website || null,
+              additionalCcEmails: ccList,
+            },
+          }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          // The server saved these edits before the deal insert failed — retry
+          // from that version (it's ours), not the one the form opened with.
+          if (typeof json.updatedAt === "string") setAgentDraftBase(json.updatedAt);
+          setError(json.error || "Couldn't submit the deal");
+          return;
+        }
+        for (const key of ["closer-stats", "closer-deals", "calendar-events", "team-attendance", "closer-agent", "closer-deal-drafts"]) {
+          queryClient.invalidateQueries({ queryKey: [key] });
+        }
+        onSuccess?.();
       } else if (adminCreate) {
         // Created closed: lands in the Deal queue with its draft invoice.
         const res = await fetch("/api/admin/deals", {
@@ -519,12 +564,15 @@ export function UnifiedDealForm({
     }
   }
 
-  const showClientAutocomplete = (context === "closer" || context === "calendar-link") && mode === "create";
+  const showClientAutocomplete =
+    (context === "closer" || context === "calendar-link" || context === "agent-draft") && mode === "create";
   const submitLabel =
     mode === "create"
-      ? context === "calendar-link" || adminCreate
-        ? "Create Deal"
-        : "Submit Entry"
+      ? context === "agent-draft"
+        ? "Submit Deal"
+        : context === "calendar-link" || adminCreate
+          ? "Create Deal"
+          : "Submit Entry"
       : "Save Changes";
   const cancelLabel = mode === "create" && context === "closer" ? "Discard" : "Cancel";
 
@@ -802,6 +850,12 @@ export function UnifiedDealForm({
                 ))}
             </SelectContent>
           </Select>
+          {context === "agent-draft" && status !== "closed" && (
+            <p className="text-xs text-muted-foreground">
+              Needs a proposal (invoice + contract)? Set it to Closed — only closed deals reach the admin team,
+              who send the proposal.
+            </p>
+          )}
         </div>
       )}
 

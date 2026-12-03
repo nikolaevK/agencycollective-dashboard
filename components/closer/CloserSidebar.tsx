@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
-import { LayoutDashboard, PlusCircle, CalendarDays, LogOut, X, StickyNote, Users, BookOpen } from "lucide-react";
+import { LayoutDashboard, PlusCircle, CalendarDays, LogOut, X, StickyNote, Users, BookOpen, Bot } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { CloserRole } from "@/lib/closers";
 import { AgencyLogo } from "@/components/layout/AgencyLogo";
@@ -21,6 +21,7 @@ const CLOSER_NAV = [
   { href: "/closer/new-deal", label: "New Deal", icon: PlusCircle },
   { href: "/closer/notes", label: "Notes", icon: StickyNote },
   { href: "/closer/ghl-contacts", label: "GHL Contacts", icon: Users },
+  { href: "/closer/agent", label: "AI Agent", icon: Bot },
   { href: "/closer/docs", label: "Documentation", icon: BookOpen },
 ];
 
@@ -50,6 +51,20 @@ export function CloserSidebar({ displayName, role, isOpen = false, onClose }: Cl
     },
     staleTime: 30_000,
     refetchInterval: 60_000,
+  });
+
+  // Agent drafts waiting for this closer's review (closers only).
+  const { data: pendingDrafts = 0 } = useQuery<number>({
+    queryKey: ["closer-deal-drafts", "count"],
+    queryFn: async () => {
+      const res = await fetch("/api/closer/deal-drafts?count=1");
+      if (!res.ok) return 0;
+      const json = await res.json();
+      return Number(json.pending ?? 0);
+    },
+    enabled: !isSetter,
+    staleTime: 60_000,
+    refetchInterval: 120_000,
   });
 
   async function handleLogout() {
@@ -107,6 +122,7 @@ export function CloserSidebar({ displayName, role, isOpen = false, onClose }: Cl
           // Badge shown next to the Notes item when the user has unseen
           // shared notes. Disappears as soon as they visit the notes page.
           const showNotesBadge = item.label === "Notes" && unreadNotes > 0;
+          const showDraftsBadge = item.href === "/closer/agent" && pendingDrafts > 0;
           return (
             <Link
               key={item.href}
@@ -125,6 +141,14 @@ export function CloserSidebar({ displayName, role, isOpen = false, onClose }: Cl
                   aria-label={`${unreadNotes} unread shared note${unreadNotes === 1 ? "" : "s"}`}
                 >
                   {unreadNotes > 99 ? "99+" : unreadNotes}
+                </span>
+              )}
+              {showDraftsBadge && (
+                <span
+                  className="ml-auto flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1.5 text-xs font-semibold text-primary-foreground"
+                  aria-label={`${pendingDrafts} deal draft${pendingDrafts === 1 ? "" : "s"} to review`}
+                >
+                  {pendingDrafts > 99 ? "99+" : pendingDrafts}
                 </span>
               )}
             </Link>

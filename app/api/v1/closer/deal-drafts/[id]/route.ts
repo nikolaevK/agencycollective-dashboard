@@ -4,7 +4,7 @@ export const runtime = "nodejs";
 import { authenticateApiRequest, tokenAuditActor } from "@/lib/api/requireApiToken";
 import { ok, fail, corsPreflight, readJsonBody } from "@/lib/api/respond";
 import { tokenHasResource } from "@/lib/apiScopes";
-import { getDealDraft, updateDealDraft, deleteDealDraft } from "@/lib/dealDrafts";
+import { getDealDraft, updateDealDraft, deleteDealDraft, DealDraftEventConflictError } from "@/lib/dealDrafts";
 import { parseDealDraftFields } from "@/lib/dealDraftFields";
 import { parseInvoiceSpec } from "@/lib/invoice/invoiceSpec";
 import { buildDealDraftInvoicePreview, checkDealDraftReferences } from "@/lib/dealDraftApproval";
@@ -56,7 +56,11 @@ export async function PATCH(request: Request, { params }: Ctx) {
     const body = await readJsonBody(request);
     if (!body) return fail("invalid_request", "Invalid JSON body", 400);
 
-    const parsed = parseDealDraftFields(body, draft.fields);
+    // A closer's own agent draft keeps the closer portal's value rule (a
+    // follow-up may have no value yet), like the admin draft routes.
+    const parsed = parseDealDraftFields(body, draft.fields, {
+      valueRule: draft.source === "closer_agent" ? "closer" : "draft",
+    });
     if (!parsed.ok) return fail("invalid_request", parsed.error, 400);
     if (!tokenHasResource(auth.token, "closer", parsed.value.closerId)) {
       return fail("resource_forbidden", "This token is not allowed to access this closer", 403);
@@ -87,6 +91,7 @@ export async function PATCH(request: Request, { params }: Ctx) {
     }).catch(() => {});
     return ok(updated);
   } catch (err) {
+    if (err instanceof DealDraftEventConflictError) return fail("conflict", err.message, 409);
     console.error("PATCH /api/v1/closer/deal-drafts/[id] error:", err);
     return fail("internal_error", "Internal server error", 500);
   }

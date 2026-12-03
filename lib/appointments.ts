@@ -245,20 +245,35 @@ export interface AppointmentIndexEntry {
  * claim wins — matches the attribution rule used by reassignDealsForEvent so
  * the UI and the deal's setter_id agree on who's credited.
  */
-export async function getAppointmentsIndex(): Promise<Record<string, AppointmentIndexEntry>> {
+export async function getAppointmentsIndex(eventIds?: string[]): Promise<Record<string, AppointmentIndexEntry>> {
   await ensureMigrated();
   const db = getDb();
-  const result = await db.execute(
-    `SELECT a.id, a.google_event_id, a.setter_id, a.client_name, a.client_email,
+  const select = `SELECT a.id, a.google_event_id, a.setter_id, a.client_name, a.client_email,
             a.scheduled_at, a.pre_call_status, a.post_call_status, a.notes, a.setter_tier, a.updated_at,
             c.display_name AS setter_name
        FROM appointments a
-       LEFT JOIN closers c ON c.id = a.setter_id
-       ORDER BY a.updated_at DESC`
-  );
+       LEFT JOIN closers c ON c.id = a.setter_id`;
+  // `eventIds` narrows the read to those events (idx_appointments_event)
+  // instead of the whole table — for callers that only need a few calls.
+  let rows: Awaited<ReturnType<typeof db.execute>>["rows"];
+  if (eventIds) {
+    const ids = [...new Set(eventIds.filter(Boolean))];
+    rows = [];
+    for (let i = 0; i < ids.length; i += 200) {
+      const part = ids.slice(i, i + 200);
+      const res = await db.execute({
+        sql: `${select} WHERE a.google_event_id IN (${part.map(() => "?").join(",")}) ORDER BY a.updated_at DESC`,
+        args: part,
+      });
+      // An event's rows all land in one chunk, newest first — what the loop needs.
+      rows.push(...res.rows);
+    }
+  } else {
+    rows = (await db.execute(`${select} ORDER BY a.updated_at DESC`)).rows;
+  }
 
   const index: Record<string, AppointmentIndexEntry> = {};
-  for (const row of result.rows) {
+  for (const row of rows) {
     const eventId = String(row.google_event_id);
     // Rows are sorted newest-first; the first one we see for a given event wins.
     if (index[eventId]) continue;

@@ -1,5 +1,9 @@
 import { getAdminSession } from "@/lib/adminSession";
+import { getCloserSession } from "@/lib/closerSession";
+import { getActiveCloserFromSession } from "@/lib/closerGuards";
 import { findOAuthClient } from "@/lib/oauth";
+import { CLOSER_MCP_PATH } from "@/lib/closerAgent/instructions";
+import { CloserOAuthConsentForm } from "@/components/oauth/CloserOAuthConsentForm";
 import { OAuthConsent } from "@/components/oauth/OAuthConsent";
 import { OAuthShell } from "@/components/oauth/OAuthShell";
 import { buttonVariants } from "@/components/ui/button";
@@ -13,6 +17,11 @@ export const dynamic = "force-dynamic";
  * params, so this page does its own admin-session + `apitokens` permission
  * check and asks a logged-out admin to sign in from another tab and retry.
  * Approval mints a regular api_token (scoped here) bound to a one-time code.
+ *
+ * The CLOSER MCP (/api/closer-mcp/mcp) shares this authorization server: a
+ * request whose RFC 8707 `resource` is that endpoint — or, without one, a
+ * browser with only a closer session — gets the closer consent instead
+ * (closer portal sign-in, mints an `ac_clsr_` token for that closer).
  */
 
 function ErrorCard({ title, body }: { title: string; body: string }) {
@@ -82,6 +91,20 @@ export default async function OAuthAuthorizePage({
   }
 
   const session = getAdminSession();
+  const resource = param("resource").replace(/\/+$/, "");
+  const closerFlow = resource ? resource.endsWith(CLOSER_MCP_PATH) : !session && !!getCloserSession();
+  if (closerFlow) {
+    return (
+      <CloserAuthorize
+        clientName={client.clientName ?? clientId}
+        clientId={clientId}
+        redirectUri={redirectUri}
+        codeChallenge={codeChallenge}
+        state={state}
+      />
+    );
+  }
+
   if (!session) {
     return (
       <OAuthShell>
@@ -129,5 +152,72 @@ export default async function OAuthAuthorizePage({
       state={state}
       adminName={session.displayName ?? session.username}
     />
+  );
+}
+
+async function CloserAuthorize(form: {
+  clientName: string;
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  state: string;
+}) {
+  const closer = await getActiveCloserFromSession();
+  if (!closer) {
+    return (
+      <OAuthShell>
+        <Card>
+          <CardHeader>
+            <h1 className="text-lg font-semibold leading-snug">Sign in required</h1>
+            <CardDescription>
+              <span className="font-medium text-foreground">{form.clientName}</span> wants to connect to your
+              Agency Collective closer tools. Sign in to the closer portal in another tab, then reload this page.
+            </CardDescription>
+          </CardHeader>
+          <CardFooter className="flex-wrap gap-2 p-4 pt-0 md:p-6 md:pt-0">
+            <a href="/?portal=closer" target="_blank" rel="noreferrer" className={buttonVariants()}>
+              Open closer login
+            </a>
+            <a href="" className={buttonVariants({ variant: "outline" })}>
+              Reload
+            </a>
+          </CardFooter>
+        </Card>
+      </OAuthShell>
+    );
+  }
+  if (closer.role === "setter") {
+    return <ErrorCard title="Not available" body="The AI agent tools are for closers — setter accounts can't connect them." />;
+  }
+  // The client NAME is whatever its registrant typed — the redirect host is
+  // where access actually goes, so show it (and flag anything that isn't a
+  // Claude app or this machine) before the closer approves.
+  const redirectHost = new URL(form.redirectUri).hostname;
+  const knownHost =
+    /(^|\.)claude\.(ai|com)$/i.test(redirectHost) || ["localhost", "127.0.0.1", "[::1]"].includes(redirectHost);
+  return (
+    <OAuthShell className="max-w-lg">
+      <Card>
+        <CardHeader>
+          <h1 className="text-lg font-semibold leading-snug break-words">Connect {form.clientName}</h1>
+          <CardDescription>
+            Signed in as <span className="font-medium text-foreground">{closer.displayName}</span>. Your agent will be
+            able to read the sales calendar, GHL contacts and messages, and your Fathom recordings, and to prepare deal
+            drafts that wait for your review. It can&apos;t submit deals, send anything or change GHL. Revoke it any
+            time from AI Agent in your portal.
+          </CardDescription>
+          <p className="pt-2 text-sm [overflow-wrap:anywhere]">
+            Access goes to <span className="font-mono font-medium">{redirectHost}</span>
+          </p>
+          {!knownHost && (
+            <p role="alert" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+              That isn&apos;t a Claude app. Only approve if you started this connection yourself from that agent — a
+              link someone sent you could hand your leads&apos; data to them.
+            </p>
+          )}
+        </CardHeader>
+        <CloserOAuthConsentForm {...form} />
+      </Card>
+    </OAuthShell>
   );
 }

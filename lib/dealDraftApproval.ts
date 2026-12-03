@@ -6,6 +6,7 @@ import type { InvoiceData } from "@/types/invoice";
 import { approveDealDraftWithInsert, type DealDraft } from "./dealDrafts";
 import type { DealDraftFields } from "./dealDraftFields";
 import { buildDealRecord, finishDealCreation } from "./dealCreation";
+import { businessTodayYmd } from "./businessTime";
 
 export type DealDraftCheck = { ok: true } | { ok: false; status: number; error: string };
 
@@ -74,8 +75,24 @@ export async function approveDealDraft(
   }
 
   // Paperwork + the proposed invoice spec, then attendance/GHL (shared with
-  // admin-entered deals — lib/dealCreation.ts).
-  const created = await finishDealCreation(record, { actorId: actor.id, invoiceSpec: draft.invoice });
+  // admin-entered deals — lib/dealCreation.ts). A draft that carries its
+  // event's title/start/end (closer agent drafts) syncs exactly like the
+  // calendar's "Link as Deal": GHL can find an appointment it hasn't linked
+  // yet, and the show is dated by the call's business-timezone day.
+  const snap = f.googleEventId && draft.eventSnapshot?.eventId === f.googleEventId ? draft.eventSnapshot : null;
+  const startMs = snap?.start ? Date.parse(snap.start) : NaN;
+  const created = await finishDealCreation(record, {
+    actorId: actor.id,
+    invoiceSpec: draft.invoice,
+    event: snap
+      ? {
+          title: snap.title,
+          startTime: snap.start,
+          endTime: snap.end,
+          dateYmd: Number.isFinite(startMs) ? businessTodayYmd(new Date(startMs)) : f.closingDate,
+        }
+      : undefined,
+  });
   return { ok: true, ...created };
 }
 

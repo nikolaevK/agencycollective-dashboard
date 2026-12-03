@@ -65,10 +65,16 @@ function text(raw: unknown, max: number): string | null {
 /**
  * Validate a create (no `base`) or a partial update (`base` = current fields;
  * only keys present in `body` change). Unknown keys are ignored.
+ *
+ * `valueRule`: "draft" (default — v1/admin drafts: only a lost deal may carry
+ * no value) or "closer" (the closer portal's rule, `dealValueRequired`: a
+ * follow-up / rescheduled call can be saved before a price exists). Closers'
+ * own agent drafts use the closer rule, like the New Deal page.
  */
 export function parseDealDraftFields(
   body: Record<string, unknown>,
-  base?: DealDraftFields
+  base?: DealDraftFields,
+  opts: { valueRule?: "draft" | "closer" } = {}
 ): FieldsResult {
   const has = (k: string) => body[k] !== undefined;
   const f: DealDraftFields = base
@@ -113,8 +119,12 @@ export function parseDealDraftFields(
     }
     f.dealValue = v;
   }
-  // Same rule as the closer form: only a lost deal may carry no value.
-  if (f.status !== "not_closed" && f.dealValue <= 0) {
+  if (opts.valueRule === "closer") {
+    if (dealValueRequired(f.status) && f.dealValue <= 0) {
+      return { ok: false, error: "dealValue must be greater than 0 (cents) for a closed or pending_signature deal" };
+    }
+  } else if (f.status !== "not_closed" && f.dealValue <= 0) {
+    // v1 / admin drafts: only a lost deal may carry no value.
     return { ok: false, error: "dealValue must be greater than 0 (cents) unless status is not_closed" };
   }
 
